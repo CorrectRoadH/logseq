@@ -1,6 +1,7 @@
 (ns frontend.worker.handler.maintenance-test
   (:require [cljs.test :refer [deftest is testing]]
             [datascript.core :as d]
+            [datascript.storage :refer [IStorage]]
             [frontend.worker.handler.maintenance :as maintenance]
             [frontend.worker.state :as worker-state]
             [logseq.common.util :as common-util]
@@ -63,3 +64,26 @@
             (maintenance/maybe-gc-graph! repo {:vacuum? :when-needed})
             (is (= [[repo {:vacuum? :when-needed}]] @calls))
             (is (true? (sqlite-gc/due-for-gc? nil)))))))))
+
+(deftest gc-graph-leaves-no-logged-transactions
+  (testing "Versions that predate the tail log can open the graph after GC"
+    (let [repo "gc-empty-tail"
+          *rows (atom {})
+          storage (reify IStorage
+                    (-store [_ addr+data-seq _delete-addrs]
+                      (swap! *rows into addr+data-seq)
+                      nil)
+                    (-restore [_ addr]
+                      (get @*rows addr)))
+          conn (d/create-conn db-schema/schema {:storage storage})
+          tail-addr 1]
+      (with-worker-graph
+        repo nil
+        (fn [_]
+          (swap! worker-state/*datascript-conns assoc repo conn)
+          (d/transact! conn [{:db/ident :logseq.kv/db-type :kv/value "db"}])
+          (is (seq (get @*rows tail-addr)))
+          (with-redefs [sqlite-gc/gc-kvs-table! (fn [& _] {:total 0 :deleted 0})]
+            (maintenance/gc-graph! repo {:vacuum? :never}))
+          (is (= [] (get @*rows tail-addr)))
+          (is (number? (:kv/value (d/entity (d/restore storage) :logseq.kv/graph-last-gc-at)))))))))

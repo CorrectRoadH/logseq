@@ -68,11 +68,13 @@
             conn (get @worker-state/*datascript-conns repo)]
         (when (and db conn)
           (log/info :gc-sqlite-dbs {:repo repo :vacuum vacuum?})
+          ;; Before the root is stored, so that the tail log stays empty and
+          ;; versions that predate the log can open the graph.
+          (mark-last-gc-at! conn)
           (ldb/store-conn! conn)
           (let [stats (sqlite-gc/gc-kvs-table! db)]
             (maybe-vacuum! db vacuum? stats)
             (checkpoint-after-gc! db)
-            (mark-last-gc-at! conn)
             (log/info :gc-sqlite-dbs-done stats)
             stats)))
       (finally
