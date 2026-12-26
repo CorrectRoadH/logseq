@@ -113,16 +113,201 @@
                 {:block/title (:block/title e)
                  :block/uuid (str (:block/uuid e))})))))
 
+(defn- invalid-input!
+  [message]
+  (throw (ex-info message {})))
+
+(defn- live-node!
+  "Returns the live (not recycled) node with uuid string `id`. `label` names
+  the argument in errors."
+  [db label id]
+  (when-not (and (string? id) (common-util/uuid-string? id))
+    (invalid-input! (str label " " (pr-str id) " must be a uuid string")))
+  (let [entity (d/entity db [:block/uuid (uuid id)])]
+    (when (or (nil? entity) (ldb/recycled? entity))
+      (invalid-input! (str label " " (pr-str id) " doesn't exist")))
+    entity))
+
 ;; upsert-nodes tool
 ;; =================
 (defn- get-ident [idents title]
   (or (get idents title)
       (throw (ex-info (str "No ident found for " (pr-str title)) {}))))
 
-(defn- build-add-block [op {:keys [class-idents]}]
-  (cond-> {:block/title (get-in op [:data :title])}
-    (get-in op [:data :tags])
-    (assoc :build/tags (mapv #(get-ident class-idents %) (get-in op [:data :tags])))))
+;; Property values of added pages and blocks
+(defn- property-key->string
+  "Data keys are keywordized JSON keys"
+  [k]
+  (subs (str k) 1))
+
+(defn- find-property
+  "Finds an existing property by uuid, :db/ident or title"
+  [db s]
+  (let [ident (keyword s)
+        found (cond
+                (common-util/uuid-string? s)
+                [(live-node! db "Property" s)]
+
+                (and (qualified-keyword? ident) (d/entity db ident))
+                [(d/entity db ident)]
+
+                :else
+                (->> (d/datoms db :avet :block/title s)
+                     (map #(d/entity db (:e %)))
+                     (filter #(and (entity-util/property? %) (not (ldb/recycled? %))))))]
+    (when (next found)
+      (invalid-input! (str "Property " (pr-str s) " matches several properties: "
+                           (string/join ", " (map (comp str :db/ident) found)) ". Use its uuid or ident")))
+    (or (first found)
+        (invalid-input! (str "Property " (pr-str s) " doesn't exist")))))
+
+(defn- assert-writable-property!
+  [property s]
+  (let [ident (:db/ident property)]
+    (when-not (entity-util/property? property)
+      (invalid-input! (str (pr-str s) " is not a property and can't be used as one")))
+    (when (and (db-property/internal-property? ident)
+               (or (= "block" (namespace ident))
+                   (not (ldb/public-built-in-property? property))
+                   (contains? db-property/read-only-properties ident)
+                   (contains? #{:class :property :never} (:logseq.property/view-context property))))
+      (invalid-input! (str "Built-in property " (pr-str s) " can't be set with :properties")))))
+
+(defn- ops->used-properties
+  "Resolves each distinct key of :properties once. A property added in the same
+  call wins over an existing one with the same title."
+  [db operations {:keys [property-idents]} properties]
+  (->> operations
+       (mapcat #(keys (get-in % [:data :properties])))
+       distinct
+       (map (fn [k]
+              (let [s (property-key->string k)
+                    new-ident (when-not (common-util/uuid-string? s) (get property-idents s))
+                    property (if new-ident
+                               (get properties new-ident)
+                               (doto (find-property db s) (assert-writable-property! s)))]
+                [k {:key s
+                    :ident (or new-ident (:db/ident property))
+                    :type (:logseq.property/type property)
+                    :many? (= :db.cardinality/many (:db/cardinality property))
+                    :closed-values (when-not new-ident
+                                     (->> (db-property/get-closed-property-values db (:db/ident property))
+                                          (map (juxt db-property/closed-value-content :block/uuid))
+                                          (into {})
+                                          not-empty))
+                    ;; Built-in properties can't be defined in import EDN
+                    :config (when-not (or new-ident (db-property/internal-property? (:db/ident property)))
+                              (select-keys property [:db/cardinality :logseq.property/type]))}])))
+       (into {})))
+
+(defn- title->journal-day
+  [title]
+  (date-time-util/journal-title->int
+   title
+   ;; consider user's date-formatter as needed
+   (date-time-util/safe-journal-title-formatters nil)))
+
+(defn- ops->page-refs
+  "Maps local :id's of added pages that are used as property values to a ref
+  that the import resolves"
+  [db operations]
+  (let [used-values (into #{}
+                          (comp (mapcat #(vals (get-in % [:data :properties])))
+                                (mapcat #(if (sequential? %) % [%]))
+                                (filter string?))
+                          operations)]
+    (->> operations
+         (filter #(and (= "page" (:entityType %)) (= "add" (:operation %)) (contains? used-values (:id %))))
+         (map (fn [{:keys [id data]}]
+                [id (if-let [journal-day (title->journal-day (:title data))]
+                      [:build/page {:build/journal journal-day}]
+                      [:block/uuid (or (:block/uuid (ldb/get-case-page db (:title data))) (random-uuid))])]))
+         (into {}))))
+
+(defn- find-page-ref
+  [db label title]
+  (let [pages (->> (d/datoms db :avet :block/title title)
+                   (map #(d/entity db (:e %)))
+                   (filter #(and (entity-util/page? %) (not (ldb/recycled? %)))))]
+    (when-not (= 1 (count pages))
+      (invalid-input! (str label " value " (pr-str title)
+                           (if (seq pages)
+                             " matches several pages. Use a uuid"
+                             " must be a node uuid, the id of a page added in the same call or the name of an existing page"))))
+    [:block/uuid (:block/uuid (first pages))]))
+
+(defn- build-single-property-value
+  [db page-refs {:keys [type closed-values] property-key :key} v]
+  (let [label (str "Property " (pr-str property-key))
+        expect! (fn [valid? expected]
+                  (when-not valid?
+                    (invalid-input! (str label " value " (pr-str v) " must be " expected))))]
+    (if closed-values
+      (let [value-uuid (get closed-values v)]
+        (expect! value-uuid (str "one of " (string/join ", " (map pr-str (keys closed-values)))))
+        [:block/uuid value-uuid])
+      (case type
+        (:default :string) (do (expect! (string? v) "a string") v)
+        :url (do (expect! (or (db-property-type/url? v) (db-property-type/macro-url? v)) "a URL") v)
+        :number (do (expect! (number? v) "a number") v)
+        :datetime (do (expect! (number? v) "a timestamp in milliseconds") v)
+        :checkbox (do (expect! (boolean? v) "a boolean") v)
+        :json (if (string? v) v (js/JSON.stringify (clj->js v :keyword-fn property-key->string)))
+        (:node :asset :date)
+        (do
+          (expect! (string? v) "a string")
+          (or (get page-refs v)
+              (when (common-util/uuid-string? v)
+                (let [node (live-node! db (str label " value") v)]
+                  (when (= :date type) (expect! (entity-util/journal? node) "a journal page"))
+                  [:block/uuid (:block/uuid node)]))
+              (if (= :date type)
+                (let [journal-day (title->journal-day v)]
+                  (expect! journal-day "a journal page's uuid or a date like \"2026-01-31\"")
+                  [:build/page {:build/journal journal-day}])
+                (find-page-ref db label v))))
+        (invalid-input! (str label " has type " (pr-str type) " which isn't supported"))))))
+
+(defn- build-property-value
+  "Converts a JSON value to a :build/properties value. Many values are a set"
+  [db page-refs {:keys [many? type] property-key :key :as property} v]
+  (let [build #(build-single-property-value db page-refs property %)]
+    (cond
+      (or (nil? v) (and many? (sequential? v) (empty? v)))
+      (invalid-input! (str "Property " (pr-str property-key) " needs a value"))
+      many?
+      (into #{} (map build) (if (sequential? v) v [v]))
+      (and (sequential? v) (not= :json type))
+      (invalid-input! (str "Property " (pr-str property-key) " accepts only one value"))
+      :else
+      (build v))))
+
+(defn- assert-no-existing-values!
+  "Adding a page that exists updates it. Import EDN doesn't remove a replaced
+  value, so only properties without a value can be set."
+  [db page title properties]
+  (doseq [ident (keys properties)]
+    (when (seq (d/datoms db :eavt (:db/id page) ident))
+      (invalid-input! (str "Page " (pr-str title) " already has a value for property " ident)))))
+
+(defn- op->build-properties
+  "Converts an operation's :properties to :build/properties"
+  [op {:keys [used-properties page-refs db]}]
+  (let [pairs (map (fn [[k v]]
+                     (let [property (get used-properties k)]
+                       [(:ident property) (build-property-value db page-refs property v)]))
+                   (get-in op [:data :properties]))]
+    (when-not (or (empty? pairs) (apply distinct? (map first pairs)))
+      (invalid-input! (str "A property is given more than once for " (pr-str (get-in op [:data :title])))))
+    (into {} pairs)))
+
+(defn- build-add-block [op {:keys [class-idents] :as context}]
+  (let [properties (op->build-properties op context)]
+    (cond-> {:block/title (get-in op [:data :title])}
+      (get-in op [:data :tags])
+      (assoc :build/tags (mapv #(get-ident class-idents %) (get-in op [:data :tags])))
+      (seq properties)
+      (assoc :build/properties properties))))
 
 (defn- ops->new-page-ids
   "Local :id's of pages added in the same call"
@@ -162,6 +347,34 @@
                                      (assoc :block/title (get-in op [:data :title])))))
                                ops)})))))
 
+(defn- build-add-page
+  [db {:keys [id data] :as op} {:keys [class-idents page-refs] :as context}]
+  (let [title (:title data)
+        journal-day (title->journal-day title)
+        tags (not-empty (mapv #(get-ident class-idents %) (:tags data)))
+        properties (op->build-properties op context)
+        existing-page (if journal-day
+                        (ldb/get-journal-page-by-day db journal-day)
+                        (ldb/get-case-page db title))
+        page-ref (get page-refs id)
+        planned-uuid (when-not journal-day (second page-ref))]
+    (when (some db-class/private-create-page-tag? (map #(d/entity db %) tags))
+      (invalid-input! (str "Page " (pr-str title) " can't use a private built-in tag")))
+    (when (and page-ref (some #(or (= page-ref %) (and (set? %) (contains? % page-ref))) (vals properties)))
+      (invalid-input! (str "Page " (pr-str title) " can't be its own property value")))
+    (when existing-page
+      (assert-no-existing-values! db existing-page title properties))
+    (cond-> (if journal-day {:build/journal journal-day} {:block/title title})
+      planned-uuid
+      (assoc :block/uuid planned-uuid)
+      (and planned-uuid (nil? existing-page))
+      (assoc :build/keep-uuid? true)
+      tags
+      ;; :build/tags replaces the import's default page tags
+      (assoc :build/tags (cond-> tags journal-day (conj :logseq.class/Journal)))
+      (seq properties)
+      (assoc :build/properties properties))))
+
 (defn- ops->pages-and-blocks
   [db operations idents]
   (let [new-blocks-by-page
@@ -170,12 +383,7 @@
         new-pages (filter #(and (= "page" (:entityType %)) (= "add" (:operation %))) operations)
         pages-and-blocks
         (into (mapv (fn [op]
-                      (cond-> {:page (if-let [journal-day (date-time-util/journal-title->int
-                                                           (get-in op [:data :title])
-                                                           ;; consider user's date-formatter as needed
-                                                           (date-time-util/safe-journal-title-formatters nil))]
-                                       {:build/journal journal-day}
-                                       {:block/title (get-in op [:data :title])})}
+                      (cond-> {:page (build-add-page db op idents)}
                         (some->> (:id op) (get new-blocks-by-page))
                         (assoc :blocks
                                (mapv #(build-add-block % idents) (get new-blocks-by-page (:id op))))))
@@ -212,7 +420,8 @@
          (->> new-properties
               (map (fn [{:keys [data] :as op}]
                      (let [title (get-in op [:data :title])
-                           prop-m (cond-> {:block/title title}
+                           prop-m (cond-> {:block/title title
+                                           :logseq.property/type :default}
                                     (some->> (:property-type data) keyword (contains? (set db-property-type/user-built-in-property-types)))
                                     (assoc :logseq.property/type (keyword (:property-type data)))
                                     (= "many" (:property-cardinality data))
@@ -257,7 +466,7 @@
                            (filter #(and (= "property" (:entityType %)) (= "add" (:operation %)))
                                    operations)))
              (into (mapcat #(get-in % [:data :tags])
-                           (filter #(and (= "block" (:entityType %)) (= "add" (:operation %)))
+                           (filter #(and (#{"block" "page"} (:entityType %)) (= "add" (:operation %)))
                                    operations)))
              distinct
              (map #(vector % (if (common-util/uuid-string? %)
@@ -276,13 +485,15 @@
      :existing-classes @existing-classes
      :existing-properties @existing-properties}))
 
-(def ^:private add-non-block-schema
-  [:map
-   [:data [:map
-           [:title :string]]]])
-
 (def ^:private uuid-string
   [:and :string [:fn {:error/message "Must be a uuid string"} common-util/uuid-string?]])
+
+(def ^:private no-property-values-schema
+  [:map
+   [:data [:map
+           [:title :string]
+           [:properties {:optional true}
+            [:fn {:error/message "Only supported when adding a page or block"} (constantly false)]]]]])
 
 (def ^:private upsert-nodes-operation-schema
   [:and
@@ -296,6 +507,7 @@
             [:title {:optional true} :string]
             [:page-id {:optional true} :string]
             [:tags {:optional true} [:sequential uuid-string]]
+            [:properties {:optional true} [:map-of :keyword :any]]
             [:property-type {:optional true} :string]
             [:property-cardinality {:optional true} [:enum "many" "one"]]
             [:property-classes {:optional true} [:sequential :string]]
@@ -306,11 +518,12 @@
     [["add" "block"] [:map
                       [:data [:map {:closed true}
                               [:tags {:optional true} [:sequential uuid-string]]
+                              [:properties {:optional true} [:map-of :keyword :any]]
                               [:title :string]
                               [:page-id :string]]]]]
-    [["add" "page"] add-non-block-schema]
-    [["add" "tag"] add-non-block-schema]
-    [["add" "property"] add-non-block-schema]
+    [["add" "page"] [:map [:data [:map [:title :string]]]]]
+    [["add" "tag"] no-property-values-schema]
+    [["add" "property"] no-property-values-schema]
     [["edit" "block"] [:map
                        [:id uuid-string]
                        ;; :tags not supported yet
@@ -383,9 +596,17 @@
                             {:errors errors})))
         _ (assert-add-block-page-ids! db operations)
         idents (operations->idents db operations)
-        pages-and-blocks (ops->pages-and-blocks db operations idents)
         classes (ops->classes operations idents)
-        properties (ops->properties operations idents)
+        new-properties (ops->properties operations idents)
+        used-properties (ops->used-properties db operations idents new-properties)
+        properties (into new-properties
+                         (keep (fn [{:keys [ident config]}] (when config [ident config])))
+                         (vals used-properties))
+        pages-and-blocks (ops->pages-and-blocks db operations
+                                                (assoc idents
+                                                       :db db
+                                                       :used-properties used-properties
+                                                       :page-refs (ops->page-refs db operations)))
         import-edn
         (cond-> {}
           (seq pages-and-blocks)
@@ -409,21 +630,6 @@
    "after" "after"})
 
 (def ^:private move-positions #{"before" "after" "first-child" "last-child"})
-
-(defn- invalid-input!
-  [message]
-  (throw (ex-info message {})))
-
-(defn- live-node!
-  "Returns the live (not recycled) node with uuid string `id`. `label` names
-  the argument in errors."
-  [db label id]
-  (when-not (and (string? id) (common-util/uuid-string? id))
-    (invalid-input! (str label " " (pr-str id) " must be a uuid string")))
-  (let [entity (d/entity db [:block/uuid (uuid id)])]
-    (when (or (nil? entity) (ldb/recycled? entity))
-      (invalid-input! (str label " " (pr-str id) " doesn't exist")))
-    entity))
 
 (defn- validate-block-tree!
   "Checks titles and optional uuids of `nodes`, which must be new and unique."

@@ -1,10 +1,12 @@
 (ns logseq.api.db-based.tools-test
-  (:require [cljs.test :refer [deftest is use-fixtures]]
+  (:require [cljs.test :refer [are deftest is use-fixtures]]
             [clojure.string :as string]
+            [datascript.core :as d]
             [frontend.db.conn :as conn]
             [frontend.test.helper :as test-helper]
             [logseq.api.db-based.tools :as api-tools]
-            [logseq.api.test-helper :as api-test]))
+            [logseq.api.test-helper :as api-test]
+            [logseq.db.frontend.property :as db-property]))
 
 (use-fixtures :each {:before api-test/start-plugin-api-db!
                      :after api-test/destroy-plugin-api-db!})
@@ -125,6 +127,79 @@
           [{:operation "add"
             :entityType "block"
             :data {:title "bad parent" :page-id block-uuid}}])))))
+
+(defn- load-property-values-graph!
+  []
+  (test-helper/load-test-files
+   {:properties {:rating {:logseq.property/type :number}
+                 :site {:logseq.property/type :url}
+                 :related {:logseq.property/type :node :db/cardinality :db.cardinality/many}
+                 :level {:logseq.property/type :default
+                         :build/closed-values [{:value "low" :uuid (random-uuid)}
+                                               {:value "high" :uuid (random-uuid)}]}}
+    :classes {:Movie {}}
+    :pages-and-blocks [{:page {:block/title "Existing Page"
+                               :build/properties {:rating 1}}}]}))
+
+(defn- add-page-op
+  [title properties & {:as op}]
+  (merge {:operation "add" :entityType "page" :data {:title title :properties properties}} op))
+
+(deftest build-upsert-nodes-edn-resolves-property-values
+  (load-property-values-graph!)
+  (let [db (conn/get-db)
+        existing (test-helper/find-page-by-title "Existing Page")
+        rating (d/entity db :user.property/rating)
+        movie (d/entity db :user.class/Movie)
+        high (db-property/get-closed-value-entity-by-name db :user.property/level "high")
+        {:keys [pages-and-blocks properties]}
+        (api-tools/build-upsert-nodes-edn
+         db
+         [{:operation "add" :entityType "property"
+           :data {:title "notes" :property-cardinality "many"}}
+          (assoc-in (add-page-op "A" {(keyword (str (:block/uuid rating))) 3
+                                      :user.property/site "https://logseq.com"
+                                      :level "high"
+                                      :related ["b" "Existing Page"]
+                                      :notes "one"}
+                                 :id "a")
+                    [:data :tags] [(str (:block/uuid movie))])
+          (add-page-op "B" {:related (str (:block/uuid existing))} :id "b")])
+        [a b] (map :page pages-and-blocks)
+        notes (some (fn [[ident m]] (when (= "notes" (:block/title m)) ident)) properties)]
+    (is (= {:user.property/rating 3
+            :user.property/site "https://logseq.com"
+            :user.property/level [:block/uuid (:block/uuid high)]
+            :user.property/related #{[:block/uuid (:block/uuid b)] [:block/uuid (:block/uuid existing)]}
+            notes #{"one"}}
+           (:build/properties a)))
+    (is (= [:user.class/Movie] (:build/tags a)))
+    (is (nil? (:block/uuid a)) "only a page that is a value needs a planned uuid")
+    (is (= {:db/cardinality :db.cardinality/many :logseq.property/type :node}
+           (:user.property/related properties)))))
+
+(deftest build-upsert-nodes-edn-rejects-invalid-property-values
+  (load-property-values-graph!)
+  (let [db (conn/get-db)
+        build #(api-tools/build-upsert-nodes-edn db [(add-page-op "New" % :id "new")])]
+    (are [message properties] (thrown-with-msg? js/Error message (build properties))
+      #"Property \"missing\" doesn't exist" {:missing 1}
+      #"must be a number" {:rating "5"}
+      #"accepts only one value" {:rating [1 2]}
+      #"must be a URL" {:site "nope"}
+      #"must be one of" {:level "medium"}
+      #"name of an existing page" {:related "Unknown page"}
+      #"doesn't exist" {:related (str (random-uuid))}
+      #"can't be its own property value" {:related "new"}
+      #"needs a value" {:rating nil}
+      #"needs a value" {:related []}
+      #"given more than once" {:rating 1 :user.property/rating 2}
+      #"can't be set with :properties" {:block/tags "x"})
+    (is (thrown-with-msg? js/Error #"already has a value"
+          (api-tools/build-upsert-nodes-edn db [(add-page-op "Existing Page" {:rating 2})])))
+    (is (thrown-with-msg? js/Error #"Only supported when adding a page or block"
+          (api-tools/build-upsert-nodes-edn
+           db [{:operation "add" :entityType "tag" :data {:title "T" :properties {:rating 2}}}])))))
 
 (defn- load-block-tools-page!
   []

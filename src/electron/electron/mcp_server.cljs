@@ -175,7 +175,15 @@
             * :data - A map of fields to set or update. This map can have the following keys:
               * :title - A page/tag/property's name or a block's content
               * :page-id - A page string uuid of a block. Required when adding a block.
-              * :tags - A list of tags as string uuids
+              * :tags - A list of tags as string uuids. Only when adding a page or block
+              * :properties - Property values as an object. Only when adding a page or block. A page that already exists can only get properties it has no value for.
+                Each key is a property's uuid, :db/ident or name, which must exist or be added in the same call.
+                Each value must match the property's type:
+                * default - text, url - a URL, number - a number, checkbox - a boolean, datetime - a timestamp in milliseconds
+                * node - an existing node's string uuid, the :id of a page added in the same call or an existing page's name
+                * date - a journal page's uuid or a date like \"2026-01-31\". Its journal page is created if missing
+                * A property with choices only accepts one of its choices
+                A property with cardinality :many takes a list of values
               * :property-type - A property's type
               * :property-cardinality - A property's cardinality. Must be :one or :many
               * :property-classes - A property's list of allowed tags, each being a uuid string or a tag's name
@@ -211,7 +219,25 @@
                    :title \"t1\"
                    :tags [\"00000002-1282-1814-5700-000000000000\"]}}]}
 
+        Prompt: Add book 'Dune' with 2 genres, a rating and its author
+        Description: This input creates two pages and sets properties of the first one, one of them being a reference to the second page:
+
+        {:operations
+          [{:operation :add
+            :entityType :page
+            :id \"temp-Dune\"
+            :data {:title \"Dune\"
+                   :tags [\"119268a6-704f-4e9e-8c34-36dfc6133729\"]
+                   :properties {\"genre\" [\"Science fiction\" \"Adventure\"]
+                                \"rating\" 5
+                                \"author\" \"temp-Herbert\"}}}
+           {:operation :add
+            :entityType :page
+            :id \"temp-Herbert\"
+            :data {:title \"Frank Herbert\"}}]}
+
          Additional advice for building operations:
+         * To add many pages, pass them in one call as it is a single change
          * Before creating any page, tag or property, check that it exists with getPage"
          :inputSchema
          #js {:operations
