@@ -55,6 +55,7 @@
    [logseq.db.frontend.schema :as db-schema]
    [logseq.db.sqlite.create-graph :as sqlite-create-graph]
    [logseq.db.sqlite.export :as sqlite-export]
+   [logseq.db.sqlite.storage :as sqlite-storage]
    [logseq.db.sqlite.util :as sqlite-util]
    [logseq.graph-parser.exporter :as gp-exporter]
    [promesa.core :as p]
@@ -528,54 +529,26 @@
         (p/catch rethrow-as-import-error!))))
 
 
-(defn upsert-addr-content!
-  "Upsert addr+data-seq. Update sqlite-cli/upsert-addr-content! when making changes"
-  [db data]
-  (assert (some? db) "sqlite db not exists")
-  (.transaction
-   db
-   (fn [tx]
-     (doseq [item data]
-       (.exec tx #js {:sql "INSERT INTO kvs (addr, content, addresses) values ($addr, $content, $addresses) on conflict(addr) do update set content = $content, addresses = $addresses"
-                      :bind item})))))
-
-(defn restore-data-from-addr
-  "Update sqlite-cli/restore-data-from-addr when making changes"
-  [db addr]
-  (assert (some? db) "sqlite db not exists")
-  (when-let [result (-> (.exec db #js {:sql "select content, addresses from kvs where addr = ?"
-                                       :bind #js [addr]
-                                       :rowMode "array"})
-                        first)]
-    (let [[content addresses] (bean/->clj result)
-          addresses (when addresses
-                      (js/JSON.parse addresses))
-          data (sqlite-util/read-transit-str content)]
-      (if (and addresses (map? data))
-        (assoc data :addresses addresses)
-        data))))
+(defn- sql-fns
+  [^Object db]
+  {:exec! (fn [statement params]
+           (.exec db #js {:sql statement :bind params}))
+   :query (fn [statement params]
+            (.exec db #js {:sql statement
+                           :bind params
+                           :rowMode "array"}))})
 
 (defn new-sqlite-storage
-  "Update sqlite-cli/new-sqlite-storage when making changes"
   [repo ^Object db]
   (reify IStorage
     (-store [_ addr+data-seq _delete-addrs]
-      (let [data (map
-                  (fn [[addr data]]
-                    (let [data' (if (map? data) (dissoc data :addresses) data)
-                          addresses (when (map? data)
-                                      (when-let [addresses (:addresses data)]
-                                        (js/JSON.stringify (bean/->js addresses))))]
-                      #js {:$addr addr
-                           :$content (sqlite-util/write-transit-str data')
-                           :$addresses addresses}))
-                  addr+data-seq)]
-        (upsert-addr-content! db data)
-        (schedule-wal-checkpoint! repo db)
-        nil))
+      (.transaction db (fn [tx]
+                         (sqlite-storage/store-rows! (sql-fns tx) addr+data-seq)))
+      (schedule-wal-checkpoint! repo db)
+      nil)
 
     (-restore [_ addr]
-      (restore-data-from-addr db addr))))
+      (sqlite-storage/restore-addr (sql-fns db) addr))))
 
 (defn- close-db-aux!
   [repo ^Object db ^Object search ^Object client-ops]

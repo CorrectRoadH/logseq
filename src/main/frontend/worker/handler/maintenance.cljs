@@ -54,7 +54,7 @@
 (defn gc-graph!
   "Collect unreachable kvs nodes for an open graph.
 
-  Callers must flush the live Datascript tree (`d/store`) first. Auto GC runs
+  Stores the live Datascript tree first. Auto GC runs
   only on graph open, before listeners, because live Datascript snapshots can
   still reload replaced B-tree nodes from disk. Undo stores inverse ops, not
   old BTSet disk addresses.
@@ -68,7 +68,7 @@
             conn (get @worker-state/*datascript-conns repo)]
         (when (and db conn)
           (log/info :gc-sqlite-dbs {:repo repo :vacuum vacuum?})
-          (d/store @conn)
+          (ldb/store-conn! conn)
           (let [stats (sqlite-gc/gc-kvs-table! db)]
             (maybe-vacuum! db vacuum? stats)
             (checkpoint-after-gc! db)

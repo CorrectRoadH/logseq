@@ -2,13 +2,12 @@
   "Primary ns to interact with DB files with node.js based CLIs"
   (:require ["better-sqlite3" :as sqlite3]
             ["path" :as node-path]
-            [cljs-bean.core :as bean]
             [clojure.string :as string]
             [datascript.storage :refer [IStorage]]
             [logseq.common.graph :as common-graph]
             [logseq.db.common.sqlite :as common-sqlite]
             [logseq.db.frontend.schema :as db-schema]
-            [logseq.db.sqlite.util :as sqlite-util]))
+            [logseq.db.sqlite.storage :as sqlite-storage]))
 
 ;; Reference same sqlite default class in cljs + nbb without needing .cljc
 (def sqlite (if (find-ns 'nbb.core) (aget sqlite3 "default") sqlite3))
@@ -19,69 +18,48 @@
   (let [stmt (.prepare db sql)]
     (.all ^object stmt)))
 
-(defn- upsert-addr-content!
-  "Upsert addr+data-seq. Should be functionally equivalent to db-worker/upsert-addr-content!"
-  [^js db data]
-  (assert db ::upsert-addr-content!)
-  (let [insert (.prepare db "INSERT INTO kvs (addr, content, addresses) values ($addr, $content, $addresses) on conflict(addr) do update set content = $content, addresses = $addresses")
-        insert-many (.transaction ^object db
-                                  (fn [data]
-                                    (doseq [item data]
-                                      (.run ^object insert item))))]
-    (insert-many data)))
-
-(defn- restore-data-from-addr
-  "Should be functionally equivalent to db-worker/restore-data-from-addr"
-  [db addr]
-  (when-let [result (-> (query db (str "select content, addresses from kvs where addr = " addr))
-                        first)]
-    (let [{:keys [content addresses]} (bean/->clj result)
-          addresses (when addresses
-                      (js/JSON.parse addresses))
-          data (sqlite-util/read-transit-str content)]
-      (if (and addresses (map? data))
-        (assoc data :addresses addresses)
-        data))))
-
 (def store-profile-state
   "Optional map. When set, each sqlite -store records {:ms :n :nodes :series}."
   (atom nil))
 
+(defn- sql-fns
+  [^js db]
+  (let [statements (js/Map.)
+        prepare (fn [statement]
+                  (or (.get statements statement)
+                      (let [stmt (.prepare db statement)]
+                        (.set statements statement stmt)
+                        stmt)))]
+    {:exec! (fn [statement params]
+             (.run ^object (prepare statement) params))
+     :query (fn [statement params]
+              (.all ^object (.raw ^object (prepare statement)) params))}))
+
 (defn- store-addr-content!
-  [db addr+data-seq]
-  (let [data (map
-              (fn [[addr data]]
-                (let [data' (if (map? data) (dissoc data :addresses) data)
-                      addresses (when (map? data)
-                                  (when-let [addresses (:addresses data)]
-                                    (js/JSON.stringify (bean/->js addresses))))]
-                  #js {:addr addr
-                       :content (sqlite-util/write-transit-str data')
-                       :addresses addresses}))
-              addr+data-seq)]
-    (upsert-addr-content! db data)))
+  [^js db sql addr+data-seq]
+  ((.transaction db #(sqlite-storage/store-rows! sql addr+data-seq))))
 
 (defn new-sqlite-storage
-  "Creates a datascript storage for sqlite. Should be functionally equivalent to db-worker/new-sqlite-storage"
+  "Creates a datascript storage for sqlite"
   [db]
-  (reify IStorage
-    (-store [_ addr+data-seq _delete-addrs]
-      ;; Only difference from db-worker impl is that js data maps don't start with '$' e.g. :$addr -> :addr
-      (if @store-profile-state
-        (let [start (js/Date.now)
-              n (count addr+data-seq)]
-          (store-addr-content! db addr+data-seq)
-          (let [ms (- (js/Date.now) start)]
-            (swap! store-profile-state
-                   (fn [s]
-                     (-> s
-                         (update :ms (fnil + 0) ms)
-                         (update :n (fnil inc 0))
-                         (update :nodes (fnil + 0) n)
-                         (update :series (fnil conj []) ms))))))
-        (store-addr-content! db addr+data-seq)))
-    (-restore [_ addr]
-      (restore-data-from-addr db addr))))
+  (let [sql (sql-fns db)]
+    (reify IStorage
+      (-store [_ addr+data-seq _delete-addrs]
+        (if @store-profile-state
+          (let [start (js/Date.now)
+                n (count addr+data-seq)]
+            (store-addr-content! db sql addr+data-seq)
+            (let [ms (- (js/Date.now) start)]
+              (swap! store-profile-state
+                     (fn [s]
+                       (-> s
+                           (update :ms (fnil + 0) ms)
+                           (update :n (fnil inc 0))
+                           (update :nodes (fnil + 0) n)
+                           (update :series (fnil conj []) ms))))))
+          (store-addr-content! db sql addr+data-seq)))
+      (-restore [_ addr]
+        (sqlite-storage/restore-addr sql addr)))))
 
 (defn open-sqlite-datascript!
   "Returns a map including `conn` for datascript connection and `sqlite` for sqlite connection"

@@ -6,18 +6,24 @@
             [logseq.common.graph-dir :as graph-dir]
             [logseq.common.path :as path]
             [logseq.db :as ldb]
+            [logseq.db.sqlite.storage :as sqlite-storage]
             [logseq.db.sqlite.util :as sqlite-util]))
 
 (defn create-kvs-table!
-  "Creates a sqlite table for use with datascript.storage if one doesn't exist"
+  "Creates the sqlite tables for use with datascript.storage if they don't exist"
   [sqlite-db]
-  (.exec sqlite-db "create table if not exists kvs (addr INTEGER primary key, content TEXT, addresses JSON)"))
+  (.exec sqlite-db sqlite-storage/kvs-table-sql)
+  (.exec sqlite-db sqlite-storage/tail-table-sql))
 
 (defn get-storage-conn
-  "Given a datascript storage, returns a datascript connection for it."
+  "Given a datascript storage that appends its tail (see
+  logseq.db.sqlite.storage), returns a datascript connection for it."
   [storage schema]
-  (or (ldb/restore-storage-conn storage)
-      (d/create-conn schema {:storage storage})))
+  (let [conn (or (ldb/restore-storage-conn storage)
+                 (d/create-conn schema {:storage storage}))]
+    (swap! (:atom conn) assoc
+           :tail-compaction-threshold sqlite-storage/tail-compaction-threshold)
+    conn))
 
 (defn sanitize-db-name
   [db-name]

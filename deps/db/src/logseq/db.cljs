@@ -219,6 +219,29 @@
       (swap! (:atom conn) assoc :db db-before ::reload-required? true)
       (log/error :reload-conn-from-storage-failed {:error (str e)}))))
 
+(defn store-conn!
+  "Stores a new root for `conn` and empties its tail, which the root now covers."
+  [conn]
+  (let [db @conn]
+    (d/store db)
+    (swap! (:atom conn) assoc
+           :tx-tail []
+           :db-last-stored db)))
+
+(defn- store-after-transact!
+  "datascript.conn/store-after-transact! with a tail size chosen by the
+  connection. Storages that rewrite their tail on every commit don't set
+  `:tail-compaction-threshold` and keep datascript's."
+  [conn {:keys [db-after tx-data tx-meta] :as tx-report}]
+  (if-let [threshold (:tail-compaction-threshold @(:atom conn))]
+    (when-not (:skip-store? @conn)
+      (let [tail (:tx-tail (swap! (:atom conn) update :tx-tail conj tx-data))]
+        (when-not (:skip-store? tx-meta)
+          (if (> (transduce (map count) + 0 tail) threshold)
+            (store-conn! conn)
+            (storage/store-tail db-after tail)))))
+    (dc/store-after-transact! conn tx-report)))
+
 (defn- transact-sync
   [conn tx-data tx-meta]
   (try
@@ -249,7 +272,7 @@
           (if (compare-and-set! conn db (:db-after tx-report))
             (do
               (try
-                (dc/store-after-transact! conn tx-report)
+                (store-after-transact! conn tx-report)
                 (catch :default e
                   (recover-from-store-failure! conn db)
                   (throw e)))
@@ -437,15 +460,10 @@
       (when-some [_storage (storage/storage @conn)]
         (vreset! *store-attempted? true)
         (try
-          (d/store @conn)
+          (store-conn! conn)
           (catch :default e
             (recover-from-store-failure! conn db-before)
-            (throw e)))
-        ;; batch-transact! bypasses conn/store-after-transact!, so keep tail bookkeeping in sync
-        ;; with the just-persisted root snapshot.
-        (swap! (:atom conn) assoc
-               :tx-tail []
-               :db-last-stored @conn))
+            (throw e))))
       (let [batch-tx-data @*tx-data
             _ (reset! *tx-data nil)
             tx-report {:db-before db-before
