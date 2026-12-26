@@ -37,4 +37,9 @@ The package installs two commands, named as in nixpkgs: `logseq-app` starts the 
 
 ## Making a release
 
-Run the `Release-Linux-NixOS` workflow with a new tag, or publish a release on GitHub and let the workflow add the files to it. Tags are versions such as `2.0.5` or `2.0.5-1`.
+Push a version tag such as `2.0.5` or `2.0.5-1`:
+
+```bash
+git tag 2.0.5-1
+git push fork 2.0.5-1
+```

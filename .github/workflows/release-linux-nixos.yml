@@ -5,58 +5,34 @@
 # publishes the Linux AppImage and zip files and logseq-nixos.tar.gz, a flake
 # that installs the zip on NixOS.
 #
-# Start it by hand with a tag to create that release, or publish a release on
-# GitHub to have the files added to it.
+# Push a version tag such as 2.0.5-1 to make a release.
 
 name: Release-Linux-NixOS
 
 on:
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release tag to create, for example 2.0.5-1'
-        type: string
-        required: true
-  release:
-    types: [published]
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+-*'
 
 env:
   CLOJURE_VERSION: '1.12.4.1618'
   NODE_VERSION: '24'
   JAVA_VERSION: '21'
   OCAML_VERSION: '5.5.2'
-  TAG: ${{ inputs.tag || github.event.release.tag_name }}
+  TAG: ${{ github.ref_name }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-linux-nixos-${{ inputs.tag || github.event.release.tag_name }}
+  group: release-linux-nixos-${{ github.ref_name }}
 
 jobs:
   compile:
     if: ${{ github.repository != 'logseq/logseq' }}
     runs-on: ubuntu-22.04
-    outputs:
-      version: ${{ steps.version.outputs.version }}
     steps:
-      - name: Check the tag
-        id: version
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version="${TAG#v}"
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error title=CheckFail::Tag must be a version such as 2.0.5 or 2.0.5-1"
-            exit 1
-          fi
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] &&
-             gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
-            echo "::error title=CheckFail::Tag $TAG already exists"
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
       - name: Check out Git repository
         uses: actions/checkout@v4
 
@@ -106,7 +82,7 @@ jobs:
 
       - name: Set the app version
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ github.ref_name }}
         run: |
           sed -i "s/defonce version \".*\"/defonce version \"$VERSION\"/" src/main/frontend/version.cljs
           grep -F "\"$VERSION\"" src/main/frontend/version.cljs
@@ -137,7 +113,7 @@ jobs:
       - name: Point the packaged app at this repository
         working-directory: static
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ github.ref_name }}
         run: |
           npm pkg set version="$VERSION"
           sed -i \
@@ -172,7 +148,7 @@ jobs:
             name: arm64
     runs-on: ${{ matrix.runner }}
     env:
-      VERSION: ${{ needs.compile.outputs.version }}
+      VERSION: ${{ github.ref_name }}
     steps:
       - name: Download static files
         uses: actions/download-artifact@v4
@@ -227,7 +203,7 @@ jobs:
 
       - name: Pack the flake
         env:
-          VERSION: ${{ needs.compile.outputs.version }}
+          VERSION: ${{ github.ref_name }}
         run: |
           nix/make-release-flake.sh "$VERSION" \
             "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG" \
@@ -267,7 +243,7 @@ jobs:
 
       - name: Build the package and run the CLI
         env:
-          VERSION: ${{ needs.compile.outputs.version }}
+          VERSION: ${{ github.ref_name }}
         run: |
           # The flake's download has a fixed hash, so Nix takes the file from the
           # store instead of the release URL, which does not exist yet.
@@ -303,11 +279,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = release ]; then
-            gh release upload "$TAG" --clobber -- *
-          else
-            flake="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/logseq-nixos.tar.gz"
-            printf 'Install on NixOS:\n\n    nix profile install %s\n' "$flake" > "$RUNNER_TEMP/notes.md"
-            gh release create "$TAG" --target "$GITHUB_SHA" --title "Logseq $TAG" \
-              --notes-file "$RUNNER_TEMP/notes.md" -- *
-          fi
+          flake="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/logseq-nixos.tar.gz"
+          printf 'Install on NixOS:\n\n    nix profile install %s\n' "$flake" > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --verify-tag --title "Logseq $TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md" -- *
