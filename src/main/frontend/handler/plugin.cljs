@@ -1320,7 +1320,10 @@
                                                 (update-plugin-settings-state id (bean/->clj settings))))))
 
                   (.on "ready" (fn [^js perf-table]
-                                 (when-let [plugins (and perf-table (.entries perf-table))]
+                                 ;; A served page gets plugin files from the graph's worker. They
+                                 ;; wait for its queries, so the time says nothing about the plugin.
+                                 (when-let [plugins (and (not config/served-graph)
+                                                      perf-table (.entries perf-table))]
                                    (->> plugins
                                      (keep
                                        (fn [[_k ^js v]]
