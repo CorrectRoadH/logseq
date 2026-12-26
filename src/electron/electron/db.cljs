@@ -18,6 +18,10 @@
 
 (def ^:private automatic-backup-keep-versions 12)
 
+(def ^:private copy-db-timeout-ms
+  "Copying takes long for large graphs and waits for the worker to be idle."
+  (* 30 60 1000))
+
 (defonce *auto-backup
   (atom {:window->repo {}
          :interval-id nil}))
@@ -83,7 +87,7 @@
    opts
    (fn [dst-path]
      (p/let [runtime (db-worker/ensure-runtime! db-name window-id)]
-       (cli-transport/invoke runtime
+       (cli-transport/invoke (assoc runtime :timeout-ms copy-db-timeout-ms)
                              :thread-api/backup-db-sqlite
                              [db-name dst-path])))))
 
@@ -92,7 +96,7 @@
   (let [_ (ensure-graph-dir! db-name)]
     (p/let [_ (fs/ensureDirSync (node-path/dirname dst-path))
             runtime (db-worker/ensure-runtime! db-name window-id)]
-      (cli-transport/invoke runtime
+      (cli-transport/invoke (assoc runtime :timeout-ms copy-db-timeout-ms)
                             :thread-api/backup-db-sqlite
                             [db-name dst-path]))))
 

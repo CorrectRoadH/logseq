@@ -202,9 +202,9 @@
               (is (= true (:created? result)))
               (is (= final-db-path (:path result)))
               (is (= [[:ensure-runtime db-name 7]
-                      [:invoke runtime :thread-api/backup-db-sqlite [db-name snapshot-path]]]
+                      [:invoke (assoc runtime :timeout-ms 1800000) :thread-api/backup-db-sqlite [db-name snapshot-path]]]
                      @worker-calls))
-              (is (= runtime runtime'))
+              (is (= (assoc runtime :timeout-ms 1800000) runtime'))
               (is (= :thread-api/backup-db-sqlite method))
               (is (= db-name repo))
               (is (not= final-db-path snapshot-path))
@@ -295,7 +295,7 @@
               (is (= {:path dst-path} result))
               (is (= "sqlite-copy" (fs/readFileSync dst-path "utf8")))
               (is (= [[:ensure-runtime db-name 7]
-                      [:invoke runtime :thread-api/backup-db-sqlite [db-name dst-path]]]
+                      [:invoke (assoc runtime :timeout-ms 1800000) :thread-api/backup-db-sqlite [db-name dst-path]]]
                      @worker-calls))
               (is (empty? @backup-calls))))
           (p/catch (fn [e]
