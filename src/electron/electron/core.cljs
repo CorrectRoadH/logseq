@@ -412,7 +412,11 @@
            (-> (.default devtoolsInstaller (.-REACT_DEVELOPER_TOOLS devtoolsInstaller))
                (.then #(js/console.log "Added Extension:" (.-REACT_DEVELOPER_TOOLS devtoolsInstaller)))))
 
+         ;; A worker that can't be stopped affects its own graph only, and opening
+         ;; that graph reports it.
          (-> (db-worker/<prepare-startup!)
+             (p/catch (fn [error]
+                        (logger/error :electron/stop-outdated-workers-failed error)))
              (p/then
               (fn [_]
                 (let [t0 (setup-interceptor! app')
@@ -488,7 +492,7 @@
 
                   (.on app' "activate" #(when @*win (.show win))))))
              (p/catch (fn [error]
-                        (logger/error :electron/worker-upgrade-failed error)
+                        (logger/error :electron/startup-failed error)
                         (.quit app')))))))
 
 (defn main []
