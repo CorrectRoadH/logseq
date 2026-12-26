@@ -4,8 +4,7 @@
   io.factorhouse/hsx                    {:git/url "https://github.com/logseq/hsx"
                                          :sha     "21615ffa2aa530cc830e3464b793a53ef4fdd18c"}
 
-  datascript/datascript                 {:git/url "https://github.com/logseq/datascript" ;; fork
-                                         :sha     "b08f3a38a7fa519571f488821ac14e1fd4f71b40"}
+  datascript/datascript                 {:local/root "../datascript"}
   datascript-transit/datascript-transit {:mvn/version "0.3.0"
                                          :exclusions [datascript/datascript]}
   funcool/promesa                       {:mvn/version "11.0.678"}

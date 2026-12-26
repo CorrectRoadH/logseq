@@ -287,11 +287,12 @@
        [(missing? $ ?b :block/link)]]]
 
     :class-instance
-    '[(class-instance ?class ?b)
-      [?b :block/tags ?tc]
-      (or
-       [(= ?class ?tc)]
-       (class-extends ?class ?tc))]
+    ;; Starts from ?class so that only its instances are read, not every tagged node
+    '[[(class-instance ?class ?b)
+       [?b :block/tags ?class]]
+      [(class-instance ?class ?b)
+       (class-extends ?class ?tc)
+       [?b :block/tags ?tc]]]
 
     ;; Matches a stored title exactly (direct callers pass capitalized values)
     ;; or by its lowercase form (the DSL lowercases filter args).

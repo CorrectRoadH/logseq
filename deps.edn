@@ -7,9 +7,7 @@
   io.github.logseq/rfx                  {:git/url "https://github.com/logseq/rfx.git"
                                          :git/sha "d37aaceb37fcaf969c5cd04646dfdb985d65d3c2"}
 
-  datascript/datascript                 {:git/url "https://github.com/logseq/datascript" ;; fork
-                                         :sha     "b08f3a38a7fa519571f488821ac14e1fd4f71b40"}
-  ;; datascript/datascript                 {:local/root "../../datascript"}
+  datascript/datascript                 {:local/root "deps/datascript"}
 
   datascript-transit/datascript-transit {:mvn/version "0.3.0"}
   borkdude/rewrite-edn                  {:mvn/version "0.5.9"}
