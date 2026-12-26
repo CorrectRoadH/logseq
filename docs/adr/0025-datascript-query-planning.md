@@ -26,7 +26,8 @@ kept in `deps/datascript`.
    can raise or need bound variables. Patterns also keep their order if one
    variable is used both as an entity and as another kind of value.
 3. The `class-instance` rule starts from the class instead of from every tagged
-   node.
+   node, and `has-ref` from the referenced node instead of from the ancestors of
+   every block.
 4. An `or-join` or `not-join` branch in which some clause matches nothing has no
    result. This used to get lost when the clause shared no variable with the
    join, so the result depended on the order of clauses.
@@ -45,6 +46,7 @@ run after opening the graph, warm is the median of later runs.
 | Pages referencing 50 nodes, 62,824 rows | 853 | 91 | 176 | 78 |
 | Tag filter | 354 | 220–240 | 168 | 39–45 |
 | Task filter | 314 | 174–241 | 156 | 24–26 |
+| Page references including nested blocks, 57,337 rows | 2336 | 641 | 2051 | 468 |
 | Journal date range | 233 | 8–11 | 63 | 2 |
 | Sum over 14,840 nodes | 204 | 219 | 79 | 89 |
 | Same with a date condition | 494 | 519 | 143 | 175 |

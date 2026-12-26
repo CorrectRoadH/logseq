@@ -31,9 +31,10 @@
    :has-ref
    '[[(has-ref ?b ?r)
       [?b :block/refs ?r]]
+     ;; Starts from ?r, otherwise the ancestors of every block are collected
      [(has-ref ?b ?r)
-      (parent ?p ?b)
-      [?p :block/refs ?r]]]})
+      [?p :block/refs ?r]
+      (parent ?p ?b)]]})
 
 ;; Rules writing advice
 ;; ====================
