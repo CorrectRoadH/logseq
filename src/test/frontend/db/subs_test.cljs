@@ -222,6 +222,28 @@
                          (subs/resource-snapshot resource-key)))
                   (unsubscribe))))))))
 
+(deftest reload-mounted-keeps-the-current-value-until-the-new-one-arrives-test
+  (async done
+         (let [resource-key [:journals]
+               calls (atom 0)]
+           (finish-async!
+            done
+            (p/with-redefs [subs/<load-resource
+                            (fn [_graph-id requested-key]
+                              (let [n (swap! calls inc)]
+                                (p/resolved
+                                 (exact-resource-patch
+                                  n requested-key #{[:journals]} [n]))))]
+              (let [unsubscribe (subs/subscribe-resource! resource-key (fn []))]
+                (p/let [_ (p/delay 0)
+                        during-reload (do (subs/reload-mounted!)
+                                          (subs/resource-snapshot resource-key))
+                        _ (p/delay 0)]
+                  (is (= {:status :ready :value [1]} during-reload))
+                  (is (= {:status :ready :value [2]}
+                         (subs/resource-snapshot resource-key)))
+                  (unsubscribe))))))))
+
 (deftest worker-snapshot-and-delta-roundtrip-update-mounted-block-test
   (async done
          (let [conn (db-test/create-conn)

@@ -146,6 +146,25 @@
                      (is false (str "unexpected error: " e))))
           (p/finally (fn [] (done)))))))
 
+(deftest connect-events-reports-only-opens-that-follow-a-failure
+  (let [subscription (atom nil)
+        reconnects (atom 0)
+        {:keys [disconnect!]} (remote/connect-events!
+                               {:base-url "http://127.0.0.1:9101"
+                                :open-sse-fn (fn [opts]
+                                               (reset! subscription opts)
+                                               {:close! (fn [])})
+                                :schedule-fn (fn [f _] (f))
+                                :on-reconnect #(swap! reconnects inc)}
+                               nil)]
+    ((:on-open @subscription))
+    (is (= 0 @reconnects))
+    ((:on-error @subscription) (js/Error. "offline"))
+    ((:on-error @subscription) (js/Error. "offline"))
+    ((:on-open @subscription))
+    (is (= 1 @reconnects))
+    (disconnect!)))
+
 (deftest connect-events-closes-current-subscription-before-reconnect
   (async done
     (let [open-count (atom 0)

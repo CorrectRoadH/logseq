@@ -89,9 +89,10 @@
             {:status (.-status res)
              :body text}))
         default-open-sse-fn
-        (fn [{:keys [url on-message on-error]}]
+        (fn [{:keys [url on-open on-message on-error]}]
           (if (exists? js/EventSource)
             (let [es (js/EventSource. url)]
+              (set! (.-onopen es) (fn [_] (on-open)))
               (set! (.-onmessage es)
                     (fn [event]
                       (when on-message
@@ -101,6 +102,7 @@
                       (when on-error
                         (on-error event))))
               {:close! (fn []
+                         (set! (.-onopen es) nil)
                          (set! (.-onmessage es) nil)
                          (set! (.-onerror es) nil)
                          (.close es))})
@@ -172,8 +174,9 @@
                 (throw error))))))
 
 (defn connect-events!
-  [{:keys [base-url auth-token event-handler open-sse-fn schedule-fn reconnect-delay-ms on-event-error still-active?]} wrapped-worker]
+  [{:keys [base-url auth-token event-handler open-sse-fn schedule-fn reconnect-delay-ms on-event-error on-reconnect still-active?]} wrapped-worker]
   (let [connected? (atom true)
+        missed-events? (atom false)
         buffer (atom "")
         subscription (atom nil)
         live? (fn []
@@ -197,6 +200,11 @@
                         (open-sse-fn
                          {:url (events-url base-url)
                           :headers (base-headers auth-token)
+                          :on-open (fn []
+                                     (when (and (live?) @missed-events?)
+                                       (reset! missed-events? false)
+                                       (when on-reconnect
+                                         (on-reconnect))))
                           :on-message (fn [chunk]
                                         (when (live?)
                                           (swap! buffer str chunk)
@@ -210,6 +218,7 @@
                           :on-error (fn [error]
                                       (when @connected?
                                         (close-subscription!)
+                                        (reset! missed-events? true)
                                         (if (live?)
                                           (do
                                             (when on-event-error

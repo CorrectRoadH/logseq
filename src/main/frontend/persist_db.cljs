@@ -152,11 +152,69 @@
            (and (> failure-count 64)
                 (zero? (mod failure-count 64))))))
 
+(defn- served-runtime
+  "Runtime of the db-worker-node that served this page."
+  [repo]
+  (when-not (same-remote-repo? repo config/served-graph)
+    (throw (ex-info "This page only serves one graph"
+                    {:code :repo-mismatch :repo repo :bound-repo config/served-graph})))
+  {:repo repo :base-url js/location.origin})
+
+(def ^:private owner-state-methods
+  "Calls every client makes on its own that replace the worker's login and sync
+  state. A served page shares the worker with the desktop app that started it, so
+  these are skipped."
+  #{:thread-api/sync-app-state
+    :thread-api/set-db-sync-config
+    :thread-api/db-sync-start
+    :thread-api/db-sync-stop
+    :thread-api/db-sync-update-presence})
+
+(def ^:private owner-account-methods
+  "Actions that would use the account logged in on the desktop app instead of the
+  one on the served page."
+  #{:thread-api/db-sync-upload-graph
+    :thread-api/db-sync-resume-upload
+    :thread-api/db-sync-stop-upload
+    :thread-api/db-sync-create-remote-graph
+    :thread-api/db-sync-download-graph-by-id
+    :thread-api/db-sync-grant-graph-access
+    :thread-api/db-sync-ensure-user-rsa-keys
+    :thread-api/init-user-rsa-key-pair
+    :thread-api/reset-user-rsa-key-pair
+    :thread-api/change-e2ee-password
+    :thread-api/clear-e2ee-password
+    :thread-api/save-e2ee-password
+    :thread-api/verify-and-save-e2ee-password})
+
+(defn- protect-owner-state
+  [wrapped-worker]
+  (fn [qkw & args]
+    (cond
+      (contains? owner-state-methods qkw)
+      (p/resolved nil)
+
+      (contains? owner-account-methods qkw)
+      (p/rejected (ex-info "Sync is managed in the desktop app that serves this page"
+                           {:code :served-graph-unsupported :method qkw}))
+
+      :else
+      (apply wrapped-worker qkw args))))
+
+(defn- handle-served-event
+  "Password and file requests belong to the desktop app: answering or dismissing
+  one here would settle it there too."
+  [event-type wrapped-worker payload]
+  (when-not (= :db-worker/ui-request event-type)
+    (worker-handler/handle event-type wrapped-worker payload)))
+
 (defn- <request-remote-runtime!
   "Asks the main process for the graph's worker runtime. The main process probes
   the worker over Node HTTP and restarts it only when it is not healthy."
   [repo generation]
-  (p/let [runtime (ipc/ipc "db-worker-runtime" repo {:generation generation})]
+  (p/let [runtime (if config/served-graph
+                    (served-runtime repo)
+                    (ipc/ipc "db-worker-runtime" repo {:generation generation}))]
     (swap! *repo-generations assoc (graph-dir/repo-identity repo) (:generation runtime))
     runtime))
 
@@ -271,6 +329,17 @@
   []
   (and (not (node-runtime?))
        (util/electron?)))
+
+(defn- remote-runtime?
+  "Whether graphs live in a db-worker-node instead of this page's web worker."
+  []
+  (or (some? config/served-graph) (electron-runtime?)))
+
+(defn- assert-graph-management!
+  []
+  (when config/served-graph
+    (throw (ex-info "Graphs cannot be created, imported or deleted from a served page"
+                    {:code :served-graph-unsupported}))))
 
 (defn- current-db-sync-config
   []
@@ -390,8 +459,12 @@
                                    (get @*repo-generations (graph-dir/repo-identity repo)))))
                     client (remote/start! (assoc runtime
                                                  :repo repo
-                                                 :event-handler worker-handler/handle
+                                                 :event-handler (if config/served-graph
+                                                                  handle-served-event
+                                                                  worker-handler/handle)
                                                  :still-active? #(remote-session-live? repo session-id)
+                                                 ;; Other machines may have changed the graph meanwhile.
+                                                 :on-reconnect (when config/served-graph db-subs/reload-mounted!)
                                                  :on-invoke-success (fn [_method _args _result]
                                                                       (reset-active-request-failures! repo session-id))
                                                  :on-invoke-failure (fn [_method _args error]
@@ -409,7 +482,10 @@
                                                                       (ex-info "db-worker event stream unavailable"
                                                                                {:code :db-worker-unavailable
                                                                                 :event-stream? true
-                                                                                :cause error}))))))]
+                                                                                :cause error}))))))
+                    client (cond-> client
+                             config/served-graph
+                             (update :wrapped-worker protect-owner-state))]
               (if (or (not= epoch @*remote-ensure-epoch)
                       (and only-if-current? (not (current-for-repo?))))
                 (do
@@ -425,8 +501,10 @@
 
 (defn <start-runtime!
   []
+  (when config/served-graph
+    (state/set-current-repo! config/served-graph))
   (cond
-    (electron-runtime?)
+    (remote-runtime?)
     (if-let [repo (state/get-current-repo)]
       (-> (<ensure-remote! repo)
           (p/catch (fn [err]
@@ -451,7 +529,11 @@
   opfs-db)
 
 (defn <list-db []
-  (if (electron-runtime?)
+  (cond
+    config/served-graph
+    (p/resolved [{:name config/served-graph}])
+
+    (electron-runtime?)
     (if-let [repo (or @remote-repo (state/get-current-repo))]
       (-> (p/let [client (<ensure-remote! repo)]
             (protocol/<list-db client))
@@ -464,9 +546,12 @@
                          [])
                        (throw err)))))
       (p/resolved []))
+
+    :else
     (protocol/<list-db (get-impl))))
 
 (defn <unsafe-delete [repo]
+  (assert-graph-management!)
   (when repo
     (if (electron-runtime?)
       (p/let [client (<ensure-remote! repo)]
@@ -474,7 +559,7 @@
       (protocol/<unsafe-delete (get-impl) repo))))
 
 (defn <close-db [repo]
-  (when repo
+  (when (and repo (not config/served-graph))
     (if (electron-runtime?)
       (if (same-remote-repo? repo @remote-repo)
         (if-let [remote-client @remote-db]
@@ -493,6 +578,7 @@
 
 (defn <import-db
   [repo data]
+  (assert-graph-management!)
   (when repo
     (if (electron-runtime?)
       (p/let [generation (ipc/ipc "createGraph" repo)
@@ -505,7 +591,7 @@
    (<open-and-fetch-schema repo {}))
   ([repo opts]
    (when repo
-     (if (electron-runtime?)
+     (if (remote-runtime?)
        (p/let [generation (when (:sync-download-graph? opts)
                             (ipc/ipc "createGraph" repo true))
                _ (when generation
@@ -529,6 +615,7 @@
 
 (defn <new [repo {:keys [create-only? on-created] :as opts}]
   {:pre [(<= (count repo) 128)]}
+  (assert-graph-management!)
   (let [opts (dissoc opts :create-only? :on-created)]
     (if (electron-runtime?)
       (p/let [generation (ipc/ipc "createGraph" repo (boolean create-only?))

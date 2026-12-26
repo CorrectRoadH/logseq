@@ -477,6 +477,160 @@
     (is (= "logseq_db_parse_args" (:repo result)))
     (is (= "/tmp/logseq-root" (:root-dir result)))))
 
+(deftest shared-listen-address-only-applies-to-the-configured-graph
+  (let [address (fn [listen graph repo]
+                  (#'db-worker-node/shared-listen-address
+                   #js {:LOGSEQ_WORKER_LISTEN listen :LOGSEQ_WORKER_LISTEN_GRAPH graph} repo))]
+    (is (nil? (address js/undefined js/undefined "logseq_db_a")))
+    (is (= {:host "192.168.0.10" :port 9101} (address "192.168.0.10:9101" "a" "logseq_db_a")))
+    (is (nil? (address "192.168.0.10:9101" "a" "logseq_db_b")))
+    (is (thrown-with-msg? js/Error #"requires LOGSEQ_WORKER_LISTEN_GRAPH"
+                          (address "192.168.0.10:9101" js/undefined "logseq_db_a")))
+    (doseq [listen ["9101" "192.168.0.10" "192.168.0.10:0" "192.168.0.10:65536" "http://192.168.0.10:9101"]]
+      (is (thrown-with-msg? js/Error #"LOGSEQ_WORKER_LISTEN must look like"
+                            (address listen "a" "logseq_db_a"))))))
+
+(deftest served-page-names-its-graph-without-breaking-out-of-the-script
+  (is (= "<head><script>window.__LOGSEQ_SERVED_GRAPH__=\"a\\u003c/script>\"</script></head>"
+         (#'db-worker-node/mark-served-page "<head></head>" "a</script>")))
+  (is (string/includes? (#'db-worker-node/mark-served-page "<head></head>" "a$$b$&") "\"a$$b$&\"")))
+
+(defn- <free-port
+  []
+  (p/create
+   (fn [resolve _]
+     (let [server (http/createServer)]
+       (.listen server 0 "127.0.0.1"
+                (fn []
+                  (let [port (.-port (.address server))]
+                    (.close server #(resolve port)))))))))
+
+(deftest enabled-plugins-lists-what-desktop-would-load
+  (async done
+         (let [root (node-helper/create-tmp-dir "db-worker-plugins")
+               dir (node-path/join root "plugins")
+               write! (fn [file content]
+                        (fs/mkdirSync (node-path/dirname file) #js {:recursive true})
+                        (fs/writeFileSync file (js/JSON.stringify (clj->js content))))
+               package! (fn [id content] (write! (node-path/join dir id "package.json") content))]
+           (package! "page" {:name "page" :main "dist/index.html"})
+           (package! "script" {:name "script" :main "index.js" :logseq {:id "s"}})
+           (package! "off" {:name "off" :main "index.html"})
+           (package! "_ignored" {:name "ignored"})
+           (fs/mkdirSync (node-path/join dir "broken"))
+           (write! (node-path/join root "settings" "off.json") {:disabled true :key "secret"})
+           (-> (p/let [plugins (#'db-worker-node/<enabled-plugins dir)
+                       missing (#'db-worker-node/<enabled-plugins (node-path/join root "none"))]
+                 (is (= {"page" {:name "page" :main "dist/index.html"}
+                         "script" {:name "script" :main "index.js"
+                                   :logseq {:id "s" :entry "__entry.html"}}}
+                        (into {} (map (fn [{:keys [id package]}]
+                                        [id (js->clj package :keywordize-keys true)]))
+                              plugins)))
+                 (is (empty? missing)))
+               (p/catch (fn [e] (is false (str "unexpected error: " e))))
+               (p/finally (fn [] (done)))))))
+
+(deftest shared-address-rejects-other-hosts-and-origins
+  (let [allowed? (fn [host origin]
+                   (#'db-worker-node/same-site? {:host "192.168.0.10" :port 9101}
+                                                #js {:headers #js {:host host :origin origin}}))]
+    (is (allowed? "192.168.0.10:9101" js/undefined))
+    (is (allowed? "192.168.0.10:9101" "http://192.168.0.10:9101"))
+    (is (not (allowed? "192.168.0.10:9101" "http://evil.example")))
+    (is (not (allowed? "192.168.0.10:9101" "null")))
+    (is (not (allowed? "evil.example:9101" "http://evil.example:9101")))))
+
+(deftest shared-server-waits-for-an-unavailable-address
+  (async done
+         (let [blocker (http/createServer)
+               stop! (atom nil)]
+           (-> (p/let [port (<free-port)
+                       _ (p/create (fn [resolve _] (.listen blocker port "127.0.0.1" resolve)))
+                       reachable? (fn []
+                                    (p/create
+                                     (fn [resolve _]
+                                       (-> (http/get #js {:host "127.0.0.1" :port port :path "/"}
+                                                     (fn [^js res] (.resume res) (resolve (= 200 (.-statusCode res)))))
+                                           (.on "error" #(resolve false))))))
+                       web-dir (node-helper/create-tmp-dir "db-worker-web")
+                       _ (fs/writeFileSync (node-path/join web-dir "index.html") "<head></head>")
+                       _ (p/with-redefs [db-worker-node/web-app-dir (constantly web-dir)
+                                         db-worker-node/shared-listen-retry-ms 20]
+                           (reset! stop! (#'db-worker-node/start-shared-server!
+                                          nil {:bound-repo "logseq_db_a"} {:host "127.0.0.1" :port port}))
+                           (p/let [_ (p/delay 50)
+                                   _ (p/create (fn [resolve _] (.close blocker resolve)))
+                                   _ (p/delay 100)]
+                             nil))
+                       after-retry (reachable?)
+                       _ (@stop!)
+                       after-stop (reachable?)]
+                 (is (true? after-retry))
+                 (is (false? after-stop)))
+               (p/catch (fn [e] (is false (str "unexpected error: " e))))
+               (p/finally (fn [] (done)))))))
+
+(deftest db-worker-node-shares-the-configured-graph-until-it-stops
+  (async done
+         (let [daemon (atom nil)
+               data-dir (node-helper/create-tmp-dir "db-worker-shared")
+               repo (str "logseq_db_shared_" (subs (str (random-uuid)) 0 8))]
+           (-> (p/let [shared-port (<free-port)
+                       _ (set! (.-LOGSEQ_WORKER_LISTEN js/process.env) (str "127.0.0.1:" shared-port))
+                       _ (set! (.-LOGSEQ_WORKER_LISTEN_GRAPH js/process.env) repo)
+                       web-dir (node-helper/create-tmp-dir "db-worker-web")
+                       _ (fs/writeFileSync (node-path/join web-dir "index.html") "<head></head>")
+                       {:keys [port stop!]} (p/with-redefs [db-worker-node/web-app-dir (constantly web-dir)]
+                                              (start-daemon! {:root-dir data-dir :repo repo}))
+                       _ (reset! daemon {:stop! stop!})
+                       _ (invoke "127.0.0.1" port "thread-api/create-or-open-db" [repo {}])
+                       query [repo ['[:find ?e . :where [?e :db/ident :logseq.class/Page]]]]
+                       local-result (invoke "127.0.0.1" port "thread-api/q" query)
+                       shared-result (invoke "127.0.0.1" shared-port "thread-api/q" query)
+                       get-path (fn [request-path headers]
+                                  (p/create
+                                   (fn [resolve reject]
+                                     (-> (http/get #js {:host "127.0.0.1" :port shared-port
+                                                        :path request-path :headers headers}
+                                                   (fn [^js res]
+                                                     (let [chunks #js []]
+                                                       (.on res "data" #(.push chunks %))
+                                                       (.on res "end" #(resolve [(.-statusCode res)
+                                                                                 (.toString (js/Buffer.concat chunks))])))))
+                                         (.on "error" reject)))))
+                       assets-dir (node-path/join data-dir "graphs"
+                                                  (graph-dir/repo->encoded-graph-dir-name repo) "assets")
+                       _ (fs/mkdirSync assets-dir #js {:recursive true})
+                       _ (fs/writeFileSync (node-path/join assets-dir "a b.svg") "<svg/>")
+                       page (get-path "/" #js {})
+                       asset (get-path "/assets/a%20b.svg" #js {})
+                       escaped (get-path "/assets/..%2fdb.sqlite" #js {})
+                       shutdown (get-path "/v1/shutdown" #js {})
+                       cross-site (get-path "/v1/events" #js {:Origin "http://evil.example"})
+                       _ (stop!)
+                       _ (reset! daemon nil)
+                       after-stop (-> (invoke-raw "127.0.0.1" shared-port "thread-api/q" query)
+                                      (p/then (constantly :listening))
+                                      (p/catch (constantly :closed)))]
+                 (is (not= port shared-port))
+                 (is (number? shared-result))
+                 (is (= local-result shared-result))
+                 (is (= 200 (first page)))
+                 (is (string/includes? (second page) repo))
+                 (is (= [200 "<svg/>"] asset))
+                 (is (= 404 (first escaped)))
+                 (is (= 404 (first shutdown)))
+                 (is (= 403 (first cross-site)))
+                 (is (= :closed after-stop)))
+               (p/catch (fn [e] (is false (str "unexpected error: " e))))
+               (p/finally (fn []
+                            (js-delete js/process.env "LOGSEQ_WORKER_LISTEN")
+                            (js-delete js/process.env "LOGSEQ_WORKER_LISTEN_GRAPH")
+                            (if-let [stop! (:stop! @daemon)]
+                              (-> (stop!) (p/finally (fn [] (done))))
+                              (done))))))))
+
 (deftest db-worker-node-parse-args-ignores-auth-token
   (let [parse-args #'db-worker-node/parse-args
         result (parse-args #js ["node" "dist/db-worker-node.js"

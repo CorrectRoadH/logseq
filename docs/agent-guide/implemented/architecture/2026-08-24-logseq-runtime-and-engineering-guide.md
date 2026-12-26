@@ -121,7 +121,38 @@ Client-facing endpoints:
 | POST | /v1/shutdown | Graceful close and process shutdown |
 
 The daemon also answers CORS preflight requests. It binds to `127.0.0.1` on an
-OS-selected port and has no remote-bind option.
+OS-selected port. Local clients always use that address.
+
+#### Opening a graph in a browser
+
+A worker can also share its graph on a second, fixed address, where it serves the
+web app, the graph's asset files, `/healthz`, `/v1/events`, and `/v1/invoke`:
+
+```bash
+# applies to the worker started by Desktop, the CLI, or by hand
+LOGSEQ_WORKER_LISTEN=192.168.0.10:9101
+LOGSEQ_WORKER_LISTEN_GRAPH=<graph>
+```
+
+Opening `http://192.168.0.10:9101` then runs every query and write in that worker.
+The page knows this from `window.__LOGSEQ_SERVED_GRAPH__`, set in the served HTML.
+
+- Requests are not authenticated: every device that can reach the address can
+  read and write the graph. The page must be opened with exactly the configured
+  address; other host names and requests from other sites are rejected.
+- The graph is reachable only while its worker runs. While the address is
+  unavailable, for example before the network is up, the worker serves local
+  clients and retries every 5 seconds. It fails to start only when the variables
+  are invalid or it has no web app beside it.
+- Pages share the worker with Desktop, so login, sync, and encryption stay
+  managed there. Undo history is shared as well.
+- Pages load the plugins that are installed and enabled in Desktop on the serving
+  machine (`~/.logseq/plugins`, listed by `/plugins.json`). Plugin settings are
+  kept per browser because Desktop's may contain keys. Plugins that use local
+  files or other Electron-only APIs do not work fully.
+- After a lost connection the page retries every second, then reloads what is on
+  screen because events sent meanwhile are not replayed.
+- Pages cannot add assets, or create, import, delete, or switch graphs.
 
 Most thread APIs require the first argument to identify the repo. The daemon
 rejects:

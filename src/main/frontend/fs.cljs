@@ -136,6 +136,10 @@
 
 (defn write-asset-file!
   [repo file-name data]
+  (when config/served-graph
+    ;; Writing to this browser would leave an asset block without its file.
+    (throw (ex-info "Assets cannot be added from a served page"
+                    {:code :served-graph-unsupported :file-name file-name})))
   (let [repo-dir (config/get-repo-dir repo)]
     (if (util/electron?)
       (let [assets-dir (path/path-join repo-dir common-config/local-assets-dir)

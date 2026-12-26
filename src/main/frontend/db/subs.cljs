@@ -423,6 +423,13 @@
           (start-load! slot-key)))))
   nil)
 
+(defn reload-mounted!
+  "Reloads everything on screen while keeping the current values visible, for
+  when changes may have been missed."
+  []
+  (swap! *store assoc :warm (empty-warm-cache))
+  (run! request-reload! (keys @*listeners)))
+
 (defn- retry-mounted-errors!
   [_key _ref _old-value ready?]
   (when ready?

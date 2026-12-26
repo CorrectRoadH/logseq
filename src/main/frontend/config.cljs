@@ -18,6 +18,11 @@
 
 (defonce publishing? common-config/PUBLISHING)
 
+(defonce ^{:doc "The graph shared by the db-worker-node that served this page, or nil.
+  Queries and writes then run in that worker instead of this browser."}
+  served-graph
+  (when (exists? js/window) js/window.__LOGSEQ_SERVED_GRAPH__))
+
 ;; this is a feature flag to enable the account tab
 ;; when it launches (when pro plan launches) it should be removed
 (def ENABLE-SETTINGS-ACCOUNT-TAB false)

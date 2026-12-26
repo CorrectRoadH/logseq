@@ -273,6 +273,23 @@ export const getCopiedBlocksFromMemory = (text) => {
   return copiedBlocksMemoryCache.blocks
 }
 
+// Pages on plain HTTP addresses have no `navigator.clipboard`.
+const writeClipboardByCopyEvent = (text, html, doc) => {
+  const onCopy = (e) => {
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    e.clipboardData.setData("text/plain", text)
+    if (html) e.clipboardData.setData("text/html", html)
+  }
+  doc.addEventListener("copy", onCopy, true)
+  try {
+    if (!doc.execCommand("copy")) console.error("The browser refused to copy")
+  } finally {
+    doc.removeEventListener("copy", onCopy, true)
+  }
+  return Promise.resolve()
+}
+
 export const writeClipboard = ({text, html, blocks}, ownerWindow) => {
   const navigator = (ownerWindow || window).navigator
   const textBlob = new Blob([text], {
@@ -280,6 +297,10 @@ export const writeClipboard = ({text, html, blocks}, ownerWindow) => {
   })
   copiedBlocksMemoryCache.text = text
   copiedBlocksMemoryCache.blocks = blocks || null
+
+  if (!navigator.clipboard) {
+    return writeClipboardByCopyEvent(text, html, (ownerWindow || window).document)
+  }
 
   // Write right away, within the user's click: Safari refuses a clipboard
   // write that waits for another promise first, and Firefox and Safari have

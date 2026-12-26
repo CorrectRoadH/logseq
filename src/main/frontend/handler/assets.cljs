@@ -308,6 +308,9 @@
          js-url?
          path                                               ;; just return the original
 
+         (and config/served-graph local-asset?)
+         (str js/location.origin (subs rpath 1))
+
          (and (alias-enabled?)
               (check-alias-path? rpath))
          (resolve-asset-real-path-url (state/get-current-repo) rpath)

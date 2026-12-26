@@ -1,7 +1,11 @@
 (ns frontend.worker.db-worker-node
   "Node.js daemon entrypoint for db-worker."
   (:require ["@logseq/graph-lifecycle" :as lifecycle]
+            ["fs" :as fs]
+            ["fs/promises" :as fs-promises]
             ["http" :as http]
+            ["os" :as os]
+            ["path" :as node-path]
             [clojure.string :as string]
             [frontend.worker.db-core :as db-core]
             [logseq.db-worker.daemon :as daemon]
@@ -444,11 +448,199 @@
       :else
       (send-text! res 404 "not-found"))))
 
+(def ^:private content-types
+  {".html" "text/html; charset=utf-8"
+   ".js" "text/javascript; charset=utf-8"
+   ".mjs" "text/javascript; charset=utf-8"
+   ".css" "text/css; charset=utf-8"
+   ".json" "application/json"
+   ".svg" "image/svg+xml"
+   ".png" "image/png"
+   ".jpg" "image/jpeg"
+   ".jpeg" "image/jpeg"
+   ".gif" "image/gif"
+   ".webp" "image/webp"
+   ".pdf" "application/pdf"
+   ".mp3" "audio/mpeg"
+   ".mp4" "video/mp4"
+   ".wasm" "application/wasm"
+   ".woff" "font/woff"
+   ".woff2" "font/woff2"
+   ".ttf" "font/ttf"})
+
+(defn- web-app-dir
+  "The packaged worker lives in the web app's js directory, a development build
+  next to its index.html."
+  []
+  (or (some (fn [dir]
+              (when (fs/existsSync (node-path/join dir "index.html")) dir))
+            [js/__dirname (node-path/dirname js/__dirname)])
+      (throw (ex-info "LOGSEQ_WORKER_LISTEN needs the web app next to the worker, but index.html is missing"
+                      {:code :missing-web-app}))))
+
+(defn- file-under
+  "Absolute path of `relative-path` inside `dir`, or nil when it escapes `dir`."
+  [dir relative-path]
+  (let [file (node-path/resolve dir (str "." node-path/sep relative-path))]
+    (when (string/starts-with? file (str (node-path/resolve dir) node-path/sep))
+      file)))
+
+(defn- mark-served-page
+  "Tells the web app which graph this worker serves."
+  [html repo]
+  (let [script (str "<script>window.__LOGSEQ_SERVED_GRAPH__="
+                    (string/replace (js/JSON.stringify repo) "<" "\\u003c")
+                    "</script></head>")]
+    ;; A function, because `$` has a meaning in replacement strings.
+    (.replace html "</head>" (fn [] script))))
+
+(defn- <send-file!
+  [^js res file transform]
+  (-> (p/let [payload (if file
+                        (fs-promises/readFile file)
+                        (p/rejected (js/Error. "Path is outside the served directory")))]
+        (.writeHead res 200 #js {"Content-Type" (get content-types
+                                                     (string/lower-case (node-path/extname file))
+                                                     "application/octet-stream")
+                                 "Cache-Control" "no-cache"
+                                 "X-Content-Type-Options" "nosniff"})
+        (.end res (transform payload)))
+      (p/catch (fn [_] (send-text! res 404 "not-found")))))
+
+(defn- plugins-dir
+  "Where Desktop installs plugins."
+  []
+  (node-path/join (os/homedir) ".logseq" "plugins"))
+
+(def ^:private plugin-entry-page "__entry.html")
+
+(defn- plugin-entry
+  [^js package]
+  (let [^js config (or (.-logseq package) #js {})]
+    (or (.-entry config) (.-main config) (.-main package))))
+
+(defn- <read-json
+  [file]
+  (p/let [text (fs-promises/readFile file "utf8")]
+    (js/JSON.parse text)))
+
+(defn- <plugin-package
+  [dir id]
+  (p/let [^js package (<read-json (node-path/join dir id "package.json"))
+          entry (plugin-entry package)]
+    (when (and entry (string/ends-with? entry ".js"))
+      ;; Browsers need a page to run a script plugin in.
+      (set! (.-logseq package)
+            (js/Object.assign #js {} (.-logseq package) #js {:entry plugin-entry-page})))
+    package))
+
+(defn- <plugin-disabled?
+  [dir id]
+  (-> (p/let [^js settings (<read-json (node-path/join (node-path/dirname dir) "settings" (str id ".json")))]
+        (true? (.-disabled settings)))
+      (p/catch (fn [^js error]
+                 (if (= "ENOENT" (.-code error)) false (throw error))))))
+
+(defn- <enabled-plugins
+  "Plugins installed and enabled in Desktop, with the package of each. Their
+  settings stay on this machine because they may contain keys."
+  [dir]
+  (p/let [entries (if (fs/existsSync dir)
+                    (fs-promises/readdir dir #js {:withFileTypes true})
+                    #js [])
+          plugins (p/all
+                   (for [^js entry entries
+                         :let [id (.-name entry)]
+                         :when (and (.isDirectory entry) (not (re-find #"^[_.]" id)))]
+                     (-> (p/let [disabled? (<plugin-disabled? dir id)]
+                           (when-not disabled?
+                             (p/let [package (<plugin-package dir id)]
+                               {:id id :package package})))
+                         (p/catch (fn [error]
+                                    (log/error :db-worker-node-plugin-unreadable {:id id :error error})
+                                    nil)))))]
+    (remove nil? plugins)))
+
+(defn- <send-plugin-entry!
+  [^js res dir id]
+  (-> (p/let [package (<read-json (node-path/join dir id "package.json"))]
+        (.writeHead res 200 #js {"Content-Type" "text/html; charset=utf-8" "Cache-Control" "no-cache"})
+        (.end res (str "<!doctype html><html><head><meta charset=\"UTF-8\">"
+                       "<script src=\"/js/lsplugin.user.js\"></script></head>"
+                       "<body><div id=\"app\"></div><script src=\""
+                       (js/encodeURI (plugin-entry package))
+                       "\"></script></body></html>")))
+      (p/catch (fn [_] (send-text! res 404 "not-found")))))
+
+(defn- <handle-plugin-request!
+  [^js res request-path]
+  (let [dir (plugins-dir)
+        [_ id file] (re-matches #"/plugins/([^/_.][^/]*)/+(.*)" request-path)]
+    (cond
+      (= "/plugins.json" request-path)
+      (-> (<enabled-plugins dir)
+          (p/then #(send-json! res 200 %))
+          (p/catch (fn [error]
+                     (log/error :db-worker-node-plugins-failed error)
+                     (send-text! res 500 "plugins-unavailable"))))
+
+      (= plugin-entry-page file)
+      (<send-plugin-entry! res dir id)
+
+      :else
+      (<send-file! res (when id (file-under (node-path/join dir id) file)) identity))))
+
+(defn- same-site?
+  "Requests are not authenticated, so pages of other sites must not be able to
+  reach the graph through a visitor's browser, including by pointing their own
+  domain at this address."
+  [{:keys [host port]} ^js req]
+  (let [origin-of (fn [url] (try (.-origin (js/URL. url)) (catch :default _ nil)))
+        served-origin (origin-of (str "http://" host ":" port))
+        origin (.. req -headers -origin)]
+    (and (= served-origin (origin-of (str "http://" (.. req -headers -host))))
+         (or (nil? origin) (= served-origin origin)))))
+
+(defn- handle-shared-request!
+  "Serves the web app, Desktop's plugins, the graph's asset files, and the worker
+  API to browsers."
+  [proxy {:keys [bound-repo shared-address web-dir] :as opts} ^js req ^js res]
+  (let [request-path (try
+                       (js/decodeURIComponent (.-pathname (js/URL. (.-url req) "http://127.0.0.1")))
+                       (catch :default _ nil))]
+    (cond
+      (nil? request-path)
+      (send-text! res 400 "bad-request")
+
+      (not (same-site? shared-address req))
+      (send-text! res 403 "forbidden")
+
+      (contains? #{"/healthz" "/v1/events" "/v1/invoke"} request-path)
+      (handle-request! proxy opts req res)
+
+      (not= "GET" (.-method req))
+      (send-text! res 405 "method-not-allowed")
+
+      (= "/" request-path)
+      (<send-file! res (node-path/join web-dir "index.html")
+                   #(mark-served-page (str %) bound-repo))
+
+      (string/starts-with? request-path "/assets/")
+      (<send-file! res (file-under (node-path/join (.-graphDir ^js @*admission) "assets")
+                                   (subs request-path (count "/assets/")))
+                   identity)
+
+      (or (= "/plugins.json" request-path) (string/starts-with? request-path "/plugins/"))
+      (<handle-plugin-request! res request-path)
+
+      :else
+      (<send-file! res (file-under web-dir request-path) identity))))
+
 (defn- make-server
-  [proxy opts]
+  [proxy handler opts]
   (let [server (http/createServer
                 (fn [^js req ^js res]
-                  (let [result (handle-request! proxy opts req res)]
+                  (let [result (handler proxy opts req res)]
                     (when (p/promise? result)
                       (swap! *requests conj result)
                       (p/finally result #(swap! *requests disj result))))))]
@@ -476,6 +668,24 @@
      :sync-download-graph? true}
     {}))
 
+(defn- shared-listen-address
+  "Address on which other machines may use this worker, in addition to its
+  loopback address. Only the graph named by LOGSEQ_WORKER_LISTEN_GRAPH is shared,
+  because every graph has its own worker and they cannot share a port."
+  [^js env repo]
+  (when-let [listen (not-empty (.-LOGSEQ_WORKER_LISTEN env))]
+    (let [[_ host port] (re-matches #"([^:/\s]+):(\d+)" listen)
+          port (js/Number port)
+          graph (not-empty (.-LOGSEQ_WORKER_LISTEN_GRAPH env))]
+      (when-not (and host (<= 1 port 65535))
+        (throw (ex-info (str "LOGSEQ_WORKER_LISTEN must look like 192.168.0.10:9101, got: " listen)
+                        {:code :invalid-listen-address})))
+      (when-not graph
+        (throw (ex-info "LOGSEQ_WORKER_LISTEN requires LOGSEQ_WORKER_LISTEN_GRAPH"
+                        {:code :missing-listen-graph})))
+      (when (graph-dir/same-repo? graph repo)
+        {:host host :port port}))))
+
 (defn- close-server!
   [^js server]
   (p/create
@@ -485,6 +695,37 @@
        (.closeIdleConnections server)
        (catch :default error
          (reject error))))))
+
+(def ^:private shared-listen-retry-ms 5000)
+
+(defn- start-shared-server!
+  "Opens the graph to browsers on the shared address and returns a function that
+  closes it. The network may come up after the worker or be missing, which must
+  not keep local clients from the graph, so listening is retried."
+  [proxy opts {:keys [host port] :as address}]
+  (let [^js server (make-server proxy handle-shared-request!
+                                (assoc opts :shared-address address :web-dir (web-app-dir)))
+        retry-id (atom nil)
+        last-error (atom nil)
+        listen! (fn [] (.listen server port host))]
+    (.on server "listening" (fn []
+                              (reset! last-error nil)
+                              (log/info :db-worker-node-shared {:host host :port port})))
+    (.on server "error" (fn [^js error]
+                          (when-not (= (.-code error) @last-error)
+                            (reset! last-error (.-code error))
+                            (log/error :db-worker-node-shared-listen-failed
+                                       {:host host :port port :error error}))
+                          (reset! retry-id (js/setTimeout listen! shared-listen-retry-ms))))
+    (listen!)
+    (fn []
+      (js/clearTimeout @retry-id)
+      (if (.-listening server)
+        (let [closed (close-server! server)]
+          ;; A browser that stopped reading a file must not keep the worker alive.
+          (.closeAllConnections server)
+          closed)
+        (p/resolved true)))))
 
 (defn- quiesce-runtime!
   []
@@ -497,14 +738,16 @@
   (reset! *sse-clients #{}))
 
 (defn- make-stop!
-  [{:keys [proxy repo server stopped? on-stopped!]}]
+  [{:keys [proxy repo server stop-shared! stopped? on-stopped!]}]
   (fn []
     (if @stopped?
       @stopped?
       (let [_ (quiesce-runtime!)
             result (-> (p/let [_ (p/all (map #(p/catch % identity) @*requests))
                                _ (<close-after! (<close-bound-repo! proxy repo)
-                                                #(close-server! server))]
+                                                (fn []
+                                                  (p/all [(close-server! server)
+                                                          (when stop-shared! (stop-shared!))])))]
                          (db-worker-log/uninstall!)
                          (lifecycle/releaseOwnership @*admission)
                          (lifecycle/recordStop @*admission nil)
@@ -520,7 +763,7 @@
         result))))
 
 (defn- <resolve-listening-daemon!
-  [{:keys [server proxy repo host port* stop!* stopped? on-stopped!]} resolve]
+  [{:keys [server stop-shared! proxy repo host port* stop!* stopped? on-stopped!]} resolve]
   (let [address (.address server)
         actual-port (if (number? address) address (.-port address))
         _ (reset! port* actual-port)
@@ -528,6 +771,7 @@
                            :repo repo
                            :actual-port actual-port
                            :server server
+                           :stop-shared! stop-shared!
                            :stopped? stopped?
                            :on-stopped! on-stopped!})]
     (p/let [_ (lifecycle/publish
@@ -548,34 +792,39 @@
   (let [stop!* (atom nil)
         stopped? (atom nil)
         port* (atom nil)
-        server (make-server proxy {:bound-repo repo
-                                   :host host
-                                   :port port*
-                                   :owner-source owner-source
-                                   :root-dir root-dir
-                                   :stop-fn (fn []
-                                              (when-let [stop! @stop!*]
-                                                (stop!)))})]
-    (p/create
-     (fn [resolve reject]
-       (.listen server port host
-                (fn []
-                  (-> (<resolve-listening-daemon! {:server server
-                                                   :proxy proxy
-                                                   :repo repo
-                                                   :host host
-                                                   :port* port*
-                                                   :stop!* stop!*
-                                                   :stopped? stopped?
-                                                   :owner-source owner-source
-                                                   :root-dir root-dir
-                                                   :on-stopped! on-stopped!}
-                                                  resolve)
-                      (p/catch (fn [error]
-                                 (.close server)
-                                 (reject error))))))
-       (.on server "error" (fn [error]
-                              (reject error)))))))
+        server-opts {:bound-repo repo
+                     :host host
+                     :port port*
+                     :owner-source owner-source
+                     :root-dir root-dir
+                     :stop-fn (fn []
+                                (when-let [stop! @stop!*]
+                                  (stop!)))}
+        server (make-server proxy handle-request! server-opts)]
+    (p/let [stop-shared! (when-let [address (shared-listen-address js/process.env repo)]
+                           (start-shared-server! proxy server-opts address))]
+      (p/create
+       (fn [resolve reject]
+         (.listen server port host
+                  (fn []
+                    (-> (<resolve-listening-daemon! {:server server
+                                                     :stop-shared! stop-shared!
+                                                     :proxy proxy
+                                                     :repo repo
+                                                     :host host
+                                                     :port* port*
+                                                     :stop!* stop!*
+                                                     :stopped? stopped?
+                                                     :owner-source owner-source
+                                                     :root-dir root-dir
+                                                     :on-stopped! on-stopped!}
+                                                    resolve)
+                        (p/catch (fn [error]
+                                   (.close server)
+                                   (when stop-shared! (stop-shared!))
+                                   (reject error))))))
+         (.on server "error" (fn [error]
+                               (reject error))))))))
 
 (defn start-daemon!
   [{:keys [root-dir repo log-level owner-source on-stopped!] :as opts}]

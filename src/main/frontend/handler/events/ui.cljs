@@ -52,6 +52,7 @@
 (defn- <asset-file-ready?
   [asset file-name]
   (if (or config/publishing?
+          config/served-graph
           (seq (:logseq.property.asset/external-url asset)))
     (p/resolved true)
     (fs/file-exists?

@@ -277,7 +277,8 @@
     (editor-handler/set-heading! id heading)))
 
 (defevent! :graph/restored [[_ graph]]
-  (when graph (assets-handler/ensure-assets-dir! graph))
+  (when (and graph (not config/served-graph))
+    (assets-handler/ensure-assets-dir! graph))
   (state/pub-event! [:graph/sync-context])
   (when (and graph (not (:graph/importing (state/get-state))))
     (schedule-search-index-build! graph))

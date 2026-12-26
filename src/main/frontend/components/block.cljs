@@ -1268,8 +1268,8 @@
            (fn []
              (let [external-url? (not (string/blank? (:logseq.property.asset/external-url block)))
                    path (path/path-join common-config/local-assets-dir file)]
-               (p/let [result (if (or external-url? config/publishing?)
-                                ;; publishing doesn't have window.pfs defined
+               (p/let [result (if (or external-url? config/publishing? config/served-graph)
+                                ;; publishing and served pages don't have window.pfs defined
                                 true
                                 (fs/file-exists? (config/get-repo-dir (state/get-current-repo)) path))]
                  (reset! file-exists?* result))))

@@ -249,16 +249,19 @@
                 (state/pub-event! [:capture-error {:error error
                                                    :payload {:type ::paste-copied-blocks-or-text}}]))))))
 
+(defn- insert-text-in-one-block!
+  [text]
+  (when (state/get-input)
+    (if (common-util/url? text)
+      (if (string/blank? (util/get-selected-text))
+        (editor-handler/insert (or (wrap-macro-url text) text) true)
+        (editor-format/html-link-format! text))
+      (editor-handler/insert text true))))
+
 (defn paste-text-in-one-block-at-point
   []
   (utils/getClipText
-   (fn [clipboard-data]
-     (when-let [_ (state/get-input)]
-       (if (common-util/url? clipboard-data)
-         (if (string/blank? (util/get-selected-text))
-           (editor-handler/insert (or (wrap-macro-url clipboard-data) clipboard-data) true)
-           (editor-format/html-link-format! clipboard-data))
-         (editor-handler/insert clipboard-data true))))
+   insert-text-in-one-block!
    (fn [error]
      (js/console.error error))))
 
@@ -273,7 +276,7 @@
           (thingatpt/markdown-src-at-point input))
     (when-not (mobile-util/native-ios?)
       (util/stop e)
-      (paste-text-in-one-block-at-point))
+      (insert-text-in-one-block! text))
     (paste-copied-blocks-or-text input text e html)))
 
 (defn- paste-file-if-exists [id e]

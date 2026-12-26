@@ -1039,11 +1039,32 @@
   (when-let [pl (first (seq (get-enabled-plugins-if-setting-schema)))]
     (state/pub-event! [:go/plugins-settings (:id pl)])))
 
+(defn- <load-served-plugins
+  "Desktop's enabled plugins, loaded from the worker that served this page. They
+  replace plugins with the same id installed in this browser."
+  []
+  (p/let [^js res (js/window.fetch "/plugins.json")
+          _ (when-not (.-ok res)
+              (throw (ex-info "Failed to list the served plugins" {:status (.-status res)})))
+          served (.json res)
+          installed (invoke-exported-api :load_installed_web_plugins)]
+    (into (bean/->clj installed)
+          (map (fn [{:keys [id package]}]
+                 (let [{:keys [theme themes]} (:logseq package)]
+                   [(keyword id)
+                    {:key id
+                     :url id
+                     :theme (boolean (or theme themes))
+                     :webPkg (assoc package :installedFromUserWebUrl
+                                    (str js/location.origin "/plugins/" (js/encodeURIComponent id)))}])))
+          (bean/->clj served))))
+
 (defn- get-user-default-plugins
   []
-  (-> (if (util/electron?)
-        (ipc/ipc "getUserDefaultPlugins")
-        (invoke-exported-api :load_installed_web_plugins))
+  (-> (cond
+        (util/electron?) (ipc/ipc "getUserDefaultPlugins")
+        config/served-graph (<load-served-plugins)
+        :else (invoke-exported-api :load_installed_web_plugins))
     (p/then #(bean/->clj %))
     (p/then (fn [plugins]
               (if (util/electron?)
