@@ -386,6 +386,15 @@
        [page])
      (remove nil?))))
 
+(defn- existing-page-rank
+  "Orders pages of the same name: live top-level pages first, then recycled ones
+  as these get restored, then namespace children, which aren't reused."
+  [page]
+  [(cond (ldb/recycled? page) 1
+         (:block/parent page) 2
+         :else 0)
+   (:db/id page)])
+
 (defn ^:large-vars/cleanup-todo ^:api create
   "Pure function without side effects"
   [db title*
@@ -425,7 +434,8 @@
                                                       (= (str ns') class-ident-namespace)))
                                                   (catch :default _ false)))
                                     (first))
-                           (first existing-names-page))
+                           (first (sort-by #(existing-page-rank (d/entity db %))
+                                           existing-names-page)))
         existing-page (or (some->> existing-page-id (d/entity db))
                           existing-page-by-journal-uuid)]
     (if (and existing-page
