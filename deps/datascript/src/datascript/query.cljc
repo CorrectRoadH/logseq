@@ -786,9 +786,14 @@
         (not (free-var? a))
         (db/ref? source a)) (conj v))))
 
-(defn limit-rel [rel vars]
+(defn limit-rel
+  "Keeps only `vars`. Tuples that differ in the other vars become equal and are
+  kept once, because joins would multiply the copies with each other."
+  [rel vars]
   (when-some [attrs' (not-empty (select-keys (:attrs rel) vars))]
-    (assoc rel :attrs attrs')))
+    (assoc rel
+      :attrs  attrs'
+      :tuples (util/distinct-by (tuple-key-fn attrs' (vec (keys attrs'))) (:tuples rel)))))
 
 (defn limit-context [context vars]
   (if-some [empty-rel (some #(when (empty? (:tuples %)) %) (:rels context))]

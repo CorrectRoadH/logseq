@@ -80,3 +80,22 @@
           "not-join removes nothing")
       (is (= #{} (d/q [:find '?n :where '[?n :tag :few] (list 'or-join '[?n] (list 'and c1 c2))] db))
           "or-join adds nothing"))))
+
+(deftest join-clauses-do-not-multiply-equal-bindings
+  (testing "2000 nodes share one agent, which would make 8 billion rows"
+    (let [n      2000
+          db     (d/db-with (d/empty-db {:agent {:db/valueType :db.type/ref}})
+                            (into [{:db/id 1 :title "Agent"} {:db/id 2 :title "Other"}]
+                                  (map (fn [i] {:db/id (+ 10 i) :agent 1 :fee i}))
+                                  (range n)))]
+      (is (= [["unregistered" 1 n]]
+             (d/q '[:find ?kind (count-distinct ?a) (count ?e)
+                    :where
+                    [?e :fee _]
+                    [?e :agent ?a]
+                    (or-join [?a ?kind]
+                             (and [?a :registered true] [(ground "registered") ?kind])
+                             (and [?x :agent ?a]
+                                  (not-join [?a] [?y :agent ?a] [?y :registered true])
+                                  [(ground "unregistered") ?kind]))]
+                  db))))))
