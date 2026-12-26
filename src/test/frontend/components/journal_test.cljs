@@ -2,6 +2,7 @@
   (:require ["react" :as react]
             ["react-dom/server" :as react-dom-server]
             [cljs.test :refer [async deftest is use-fixtures]]
+            [clojure.string :as string]
             [frontend.components.journal :as journal]
             [frontend.components.page :as page]
             [frontend.db.hooks :as db-hooks]
@@ -92,7 +93,7 @@
 
 (deftest journals-root-fills-its-scroll-container-test
   (let [journal-uuid (random-uuid)]
-    (with-redefs [db-hooks/use-resource (constantly [journal-uuid])
+    (with-redefs [db-hooks/use-resource-snapshot (constantly {:status :ready :value [journal-uuid]})
                   db-hooks/use-block (constantly {})
                   subs/block-snapshot
                   (constantly {:status :ready})
@@ -106,14 +107,21 @@
         (is (re-find #"id=\"journals\"[^>]*class=\"[^\"]*h-full" markup)
             "The virtualized journal root must fill the mobile scroll container.")))))
 
+(deftest journals-show-a-placeholder-only-while-loading-test
+  (doseq [[status placeholder?] [[:loading true] [:ready false]]]
+    (with-redefs [db-hooks/use-resource-snapshot (constantly {:status status :value nil})]
+      (is (= placeholder?
+             (string/includes? (render-static (journal/all-journals)) "journal-item-placeholder"))
+          status))))
+
 (deftest journals-use-one-resource-and-need-no-scroll-loader-test
   (let [journal-uuids (vec (repeatedly 12 random-uuid))
         resource-keys (atom [])
         virtual-opts (atom nil)]
-    (with-redefs [db-hooks/use-resource
+    (with-redefs [db-hooks/use-resource-snapshot
                   (fn [resource-key]
                     (swap! resource-keys conj resource-key)
-                    journal-uuids)
+                    {:status :ready :value journal-uuids})
                   subs/block-snapshot (constantly {:status :ready})
                   hooks/use-effect! (fn [& _args])
                   hooks/use-ref (fn [value] #js {:current value})
@@ -137,7 +145,7 @@
         block-value (atom nil)
         virtual-opts (atom nil)
         page-calls (atom [])]
-    (with-redefs [db-hooks/use-resource (constantly [journal-uuid])
+    (with-redefs [db-hooks/use-resource-snapshot (constantly {:status :ready :value [journal-uuid]})
                   subs/block-snapshot (constantly {:status :loading})
                   hooks/use-state
                   (fn [initial]

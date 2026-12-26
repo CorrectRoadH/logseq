@@ -87,9 +87,13 @@
 
 (hsx/defc all-journals
   []
-  (let [journal-uuids (vec (db-hooks/use-resource [:journals]))
+  (let [{:keys [status value]} (db-hooks/use-resource-snapshot [:journals])
+        journal-uuids (vec value)
         [scrolling? set-scrolling!] (hooks/use-state false)]
-    (when (seq journal-uuids)
+    (if (empty? journal-uuids)
+      ;; The worker answers late while it is busy, e.g. during an import
+      (when (= :loading status)
+        (journal-placeholder))
       (if (util/rtc-test-without-virtualization?)
         [:div#journals.h-full
          (map-indexed
