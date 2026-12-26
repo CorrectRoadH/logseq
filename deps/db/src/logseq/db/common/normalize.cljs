@@ -158,19 +158,31 @@
   (or (= :db.type/ref (:db/valueType (d/entity db-after attr)))
       (= :db.type/ref (:db/valueType (d/entity db-before attr)))))
 
-(defn normalize-datom
-  [db-after db-before [e a v t added]]
+(defn- resolvers
+  "Resolvers for the datoms of one tx. They remember their results because a
+  tx repeats the same entities and attributes in many datoms."
+  [db-after db-before]
+  {:lookup (memoize (fn [retract? e] (resolve-eid db-before db-after retract? e)))
+   :ref-attr? (memoize (fn [attr] (ref-value-type? db-after db-before attr)))})
+
+(defn- normalize-datom*
+  [{:keys [lookup ref-attr?]} [e a v t added]]
   (let [retract? (not added)
-        e' (resolve-eid db-before db-after retract? e)
+        e' (lookup retract? e)
         v' (if (and (integer? v)
                     (pos? v)
-                    (ref-value-type? db-after db-before a))
-             (resolve-eid db-before db-after retract? v)
+                    (ref-attr? a))
+             (lookup retract? v)
              v)]
     (when (and (some? e') (some? v'))
       (if added
         [:db/add e' a v' t]
         [:db/retract e' a v' t]))))
+
+(defn normalize-datoms
+  "Normalizes the datoms of one tx, without those that can't be resolved"
+  [db-after db-before datoms]
+  (keep (partial normalize-datom* (resolvers db-after db-before)) datoms))
 
 (defn- normalize-retract-entity-item
   [db-before d]
@@ -181,19 +193,20 @@
       [op e'])))
 
 (defn- normalize-tx-item
-  [db-after db-before d]
+  [resolvers' db-before d]
   (case (count d)
-    5 (normalize-datom db-after db-before d)
+    5 (normalize-datom* resolvers' d)
     2 (normalize-retract-entity-item db-before d)
     nil))
 
 (defn normalize-tx-data
   [db-after db-before tx-data]
-  (->> tx-data
-       remove-conflict-datoms
-       (replace-attr-retract-with-retract-entity db-after)
-       sort-datoms
-       (keep #(normalize-tx-item db-after db-before %))
-       (remove-retract-entity-ref db-after)
-       reorder-retract-entity
-       distinct))
+  (let [resolvers' (resolvers db-after db-before)]
+    (->> tx-data
+         remove-conflict-datoms
+         (replace-attr-retract-with-retract-entity db-after)
+         sort-datoms
+         (keep #(normalize-tx-item resolvers' db-before %))
+         (remove-retract-entity-ref db-after)
+         reorder-retract-entity
+         distinct)))

@@ -136,6 +136,30 @@
     (or (empty? declaring-class-ids)
         (some declaring-class-ids (entity-class-ids db eid)))))
 
+;; Each db value has its own defaults, so a changed default is never stale.
+(defonce ^:private *db->property-defaults (js/WeakMap.))
+
+(defn- get-property-default
+  "Returns `[property-eid default]` when k is a property that has a default.
+   Most lookups of a missing attribute end here, so the result is kept per db."
+  [db k]
+  (let [*defaults (or (.get *db->property-defaults db)
+                      (let [*new (volatile! {})]
+                        (.set *db->property-defaults db *new)
+                        *new))
+        cached (get @*defaults k ::none)]
+    (if (keyword-identical? ::none cached)
+      (let [result (when-let [property (entity-memoized db k)]
+                     (let [property-type (lookup-entity property :logseq.property/type nil)
+                           default (if (keyword-identical? :checkbox property-type)
+                                     (lookup-entity property :logseq.property/scalar-default-value nil)
+                                     (lookup-entity property :logseq.property/default-value nil))]
+                       (when (some? default)
+                         [(:db/id property) default])))]
+        (vswap! *defaults assoc k result)
+        result)
+      cached)))
+
 (defn- lookup-kv-with-default-value
   [db ^Entity e k default-value]
   (or
@@ -147,14 +171,9 @@
        result
        ;; property default value
        (when (qualified-keyword? k)
-         (when-let [property (entity-memoized db k)]
-           (let [property-type (lookup-entity property :logseq.property/type nil)
-                 property-default (if (keyword-identical? :checkbox property-type)
-                                    (lookup-entity property :logseq.property/scalar-default-value nil)
-                                    (lookup-entity property :logseq.property/default-value nil))]
-             (when (and (some? property-default)
-                        (property-default-applies? db (.-eid e) (:db/id property)))
-               property-default))))))))
+         (when-let [[property-eid property-default] (get-property-default db k)]
+           (when (property-default-applies? db (.-eid e) property-eid)
+             property-default)))))))
 
 (defn- get-property-keys
   [^Entity e]

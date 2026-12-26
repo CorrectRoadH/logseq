@@ -120,10 +120,9 @@
 (defn reverse-tx-data [db-before db-after tx-data]
   (->> tx-data
        reverse
-       (keep (fn [[e a v t added]]
-               (let [reversed-datom (d/datom e a v t (not added))]
-                 ;; trick: reverse the order of `db-before` and `db-after`
-                 (db-normalize/normalize-datom db-before db-after reversed-datom))))
+       (map (fn [[e a v t added]] (d/datom e a v t (not added))))
+       ;; trick: reverse the order of `db-before` and `db-after`
+       (db-normalize/normalize-datoms db-before db-after)
        (db-normalize/replace-attr-retract-with-retract-entity-v2 db-after)
        db-normalize/reorder-retract-entity))
 

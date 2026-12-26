@@ -69,10 +69,24 @@
   [tx-data]
   (remove #(= :block/tx-id (:a %)) tx-data))
 
+(def ^:private ^:dynamic *entity-cache*
+  "js/Map of db -> js/Map of entity id -> entity, for one affected-keys call.
+  Every key fn visits the same entities, and an entity keeps the attributes it
+  has read."
+  nil)
+
 (defn- entity-at
   [db entity-id]
   (when db
-    (d/entity db entity-id)))
+    (let [entities (or (.get *entity-cache* db)
+                       (let [entities (js/Map.)]
+                         (.set *entity-cache* db entities)
+                         entities))]
+      (if (.has entities entity-id)
+        (.get entities entity-id)
+        (let [entity (d/entity db entity-id)]
+          (.set entities entity-id entity)
+          entity)))))
 
 (defn- entity-uuid-at
   [db entity-id]
@@ -381,17 +395,26 @@
 
 (defn- display-property-keys
   [db-before db-after datoms]
-  (into #{}
-        (keep (fn [{:keys [e a]}]
-                (when (or (contains? #{:block/tags
-                                       :block/closed-value-property}
-                                     a)
-                          (property-entity? (entity-at db-before a))
-                          (property-entity? (entity-at db-after a)))
-                  (when-let [block-uuid (or (entity-uuid-at db-after e)
-                                            (entity-uuid-at db-before e))]
-                    [:display-properties block-uuid]))))
-        datoms))
+  (let [display-attrs (into #{}
+                            (comp
+                             (map :a)
+                             (distinct)
+                             (filter #(or (contains? #{:block/tags
+                                                       :block/closed-value-property}
+                                                     %)
+                                          (property-entity? (entity-at db-before %))
+                                          (property-entity? (entity-at db-after %)))))
+                            datoms)]
+    (into #{}
+          (comp
+           (filter #(contains? display-attrs (:a %)))
+           (map :e)
+           (distinct)
+           (keep (fn [e]
+                   (when-let [block-uuid (or (entity-uuid-at db-after e)
+                                             (entity-uuid-at db-before e))]
+                     [:display-properties block-uuid]))))
+          datoms)))
 
 (defn- property-config-changed?
   [db-before db-after datoms]
@@ -527,7 +550,7 @@
         datoms))
 
 (defn- ref-target-keys
-  [db-before db-after datoms]
+  [db-before db-after datoms entity-ids]
   (let [direct-target-uuids
         (mapcat (fn [datom]
                   (when (= :block/refs (:a datom))
@@ -535,20 +558,19 @@
                      (ref-uuid-at db-after (:v datom))]))
                 datoms)
         ref-block-uuids
-        (mapcat (fn [datom]
+        (mapcat (fn [entity-id]
                   (mapcat (fn [db]
                             (map :block/uuid
-                                 (values (:block/refs (entity-at db (:e datom))))))
+                                 (values (:block/refs (entity-at db entity-id)))))
                           [db-before db-after]))
-                datoms)]
+                entity-ids)]
     (into #{}
           (keep (fn [target-uuid]
                   (when (uuid? target-uuid)
                     [:refs target-uuid])))
           (concat direct-target-uuids ref-block-uuids))))
 
-(defn affected-keys
-  "Return the exact renderer resource keys affected by `tx-report`."
+(defn- affected-keys*
   [{:keys [db-before db-after tx-data]}]
   (let [datoms (vec (semantic-datoms tx-data))
         touched-entity-ids (datom-entity-ids datoms)
@@ -578,5 +600,11 @@
            (view-keys db-before db-after touched-entity-ids)
            (class-membership-keys db-before db-after datoms)
            (when class-tree-changed? [[:class-tree]])
-           (ref-target-keys db-before db-after datoms)
+           (ref-target-keys db-before db-after datoms touched-entity-ids)
            (when ref-scope-changed? [[:ref-scope]])))))
+
+(defn affected-keys
+  "Return the exact renderer resource keys affected by `tx-report`."
+  [tx-report]
+  (binding [*entity-cache* (js/Map.)]
+    (affected-keys* tx-report)))

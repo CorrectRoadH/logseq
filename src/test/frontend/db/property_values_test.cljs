@@ -49,6 +49,25 @@
         values (entity-plus/lookup-kv-then-entity property :property/closed-values)]
     (is (= ["Visible closed value"] (map :block/title values)))))
 
+(deftest property-default-follows-the-db-value-test
+  (let [conn (conn/get-db repo false)
+        flag #(:user.property/default-flag (d/entity % [:block/uuid #uuid "00000000-0000-4000-8000-000000000001"]))]
+    (d/transact! conn [{:db/id -1
+                        :db/ident :user.property/default-flag
+                        :logseq.property/type :checkbox}
+                       {:db/id -2
+                        :block/uuid #uuid "00000000-0000-4000-8000-000000000001"
+                        :block/title "block"}])
+    (let [without-default @conn
+          _ (is (nil? (flag without-default)))
+          _ (d/transact! conn [{:db/ident :user.property/default-flag
+                                :logseq.property/scalar-default-value true}])
+          with-default @conn]
+      (is (true? (flag with-default)))
+      (is (nil? (flag without-default)))
+      (d/transact! conn [[:db/retract [:db/ident :user.property/default-flag] :logseq.property/scalar-default-value]])
+      (is (nil? (flag @conn))))))
+
 (defn- assert-deleting-block-removes-cli-created-property-values
   [property-type property-ident value]
   (let [property-title (name property-ident)

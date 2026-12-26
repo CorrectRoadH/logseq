@@ -932,23 +932,22 @@
   [db block-id property-id]
   (entity-direct-value db block-id property-id))
 
-(defn- render-positioned-property?
-  [db block-id property-id position {:keys [allow-empty-block-below?]}]
-  (when-let [{:keys [public? hide? hide-empty? default?]
-              property-position :position}
+(defn- visible-property-position
+  "The position a property renders at for a block, or nil when it isn't shown at
+  one of render-property-positions."
+  [db block-id property-id {:keys [allow-empty-block-below? class-page?]}]
+  (when-let [{:keys [public? hide? hide-empty? default? position]}
              (positioned-property-meta db property-id)]
-    (let [property-value (block-direct-property-value db block-id property-id)
-          empty-value? (and (nil? property-value) (not default?))]
-      (and
-       public?
-       (= property-position position)
-       (not (and hide-empty? empty-value?))
-       (not hide?)
-       (not (and
-             (= property-position :block-below)
-             (nil? property-value)
-             (not allow-empty-block-below?)
-             (not (render-tag-class-page? db (d/entity db block-id)))))))))
+    (when (and public?
+               (not hide?)
+               (some #(= position %) render-property-positions))
+      (let [no-value? (nil? (block-direct-property-value db block-id property-id))]
+        (when-not (or (and hide-empty? no-value? (not default?))
+                      (and (= position :block-below)
+                           no-value?
+                           (not allow-empty-block-below?)
+                           (not class-page?)))
+          position)))))
 
 (defn block-positioned-property-idents-by-position
   "All visible positioned property idents for a block, grouped once.
@@ -968,20 +967,17 @@
                             distinct))
         grouped (group-by
                  (fn [property-id]
-                   (some (fn [position]
-                           (when (render-positioned-property?
-                                  db block-id property-id position
-                                  {:allow-empty-block-below?
-                                   (contains? classes-property-ids-set property-id)})
-                             position))
-                         render-property-positions))
+                   (visible-property-position
+                    db block-id property-id
+                    {:allow-empty-block-below? (contains? classes-property-ids-set property-id)
+                     :class-page? class-page?}))
                  property-ids)]
     (into {}
           (keep (fn [[position idents]]
                   (when (and position (seq idents))
                     [position
                      (->> idents
-                          (keep #(d/entity db %))
+                          (keep #(:property (positioned-property-meta db %)))
                           db-property/sort-properties
                           (mapv :db/ident))])))
           grouped)))
