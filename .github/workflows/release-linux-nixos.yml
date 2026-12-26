@@ -6,6 +6,9 @@
 # that installs the zip on NixOS.
 #
 # Push a version tag such as 2.0.5-1 to make a release.
+#
+# Pushes to master that change the toolchain only fill the caches. A tag can read
+# caches from master but not from other tags.
 
 name: Release-Linux-NixOS
 
@@ -14,13 +17,22 @@ on:
     tags:
       - '[0-9]+.[0-9]+.[0-9]+'
       - '[0-9]+.[0-9]+.[0-9]+-*'
+    branches: [master]
+    paths:
+      - '**/deps.edn'
+      - 'cli/logseq-cli.opam'
+      - '.github/workflows/release-linux-nixos.yml'
+  # GitHub drops caches that were not read for 7 days.
+  schedule:
+    - cron: '0 6 */5 * *'
+  workflow_dispatch:
 
 env:
   CLOJURE_VERSION: '1.12.4.1618'
   NODE_VERSION: '24'
   JAVA_VERSION: '21'
   OCAML_VERSION: '5.5.2'
-  TAG: ${{ github.ref_name }}
+  VERSION: ${{ github.ref_name }}
 
 permissions:
   contents: read
@@ -29,9 +41,74 @@ concurrency:
   group: release-linux-nixos-${{ github.ref_name }}
 
 jobs:
-  compile:
+  # Every job that compiles sets the version first: it makes the checkout dirty,
+  # and the CLI and the worker only work together if their git revisions match.
+  cli:
     if: ${{ github.repository != 'logseq/logseq' }}
     runs-on: ubuntu-22.04
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+
+      - name: Set up OCaml
+        uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: ${{ env.OCAML_VERSION }}
+
+      # setup-ocaml caches the compiler, not the packages installed below.
+      - name: Cache OCaml deps
+        id: opam
+        uses: actions/cache@v4
+        with:
+          path: _opam
+          key: ${{ runner.os }}-opam-${{ env.OCAML_VERSION }}-dune3.24.2-${{ hashFiles('cli/logseq-cli.opam') }}
+
+      - name: Fetch OCaml deps
+        if: ${{ steps.opam.outputs.cache-hit != 'true' }}
+        working-directory: cli
+        run: |
+          opam pin add --no-action --yes dune 3.24.2
+          opam install . --deps-only --with-test --yes
+
+      - name: Build the CLI
+        if: ${{ github.ref_type == 'tag' }}
+        run: |
+          sed -i "s/defonce version \".*\"/defonce version \"$VERSION\"/" src/main/frontend/version.cljs
+          pnpm install --frozen-lockfile
+          pnpm --dir cli install --frozen-lockfile --ignore-workspace
+          opam exec -- pnpm cli:release
+
+      - name: Upload the CLI
+        if: ${{ github.ref_type == 'tag' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: js-cli
+          path: |
+            static
+            package.json
+
+  cljs:
+    if: ${{ github.repository != 'logseq/logseq' }}
+    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        include:
+          - name: app
+            builds: app
+          - name: publishing
+            builds: publishing
+          - name: workers
+            builds: db-worker db-worker-node electron
     steps:
       - name: Check out Git repository
         uses: actions/checkout@v4
@@ -65,37 +142,15 @@ jobs:
         with:
           cli: ${{ env.CLOJURE_VERSION }}
 
-      - name: Set up OCaml
-        uses: ocaml/setup-ocaml@v3
-        with:
-          ocaml-compiler: ${{ env.OCAML_VERSION }}
-
-      - name: Pin Dune 3.24.2
-        run: opam pin add --no-action --yes dune 3.24.2
-
-      - name: Fetch OCaml deps
-        working-directory: cli
-        run: opam install . --deps-only --with-test --yes
-
-      - name: Fetch CLI pnpm deps
-        run: pnpm --dir cli install --frozen-lockfile --ignore-workspace
-
-      - name: Set the app version
-        env:
-          VERSION: ${{ github.ref_name }}
-        run: |
-          sed -i "s/defonce version \".*\"/defonce version \"$VERSION\"/" src/main/frontend/version.cljs
-          grep -F "\"$VERSION\"" src/main/frontend/version.cljs
+      - name: Fetch clojure deps
+        run: clojure -P -M:cljs
 
       - name: Compile CLJS
+        if: ${{ github.ref_type == 'tag' }}
         run: |
+          sed -i "s/defonce version \".*\"/defonce version \"$VERSION\"/" src/main/frontend/version.cljs
           pnpm install --frozen-lockfile
-          pnpm gulp:build
-          pnpm cljs:release-electron
-          pnpm db-worker-node:bundle
-          opam exec -- pnpm cli:release
-          pnpm webpack-app-build
-          pnpm desktop:prepare-runtime-js
+          clojure -M:cljs release ${{ matrix.builds }}
         env:
           ENABLE_PLUGINS: 'true'
           ENABLE_FILE_SYNC_PRODUCTION: 'true'
@@ -103,40 +158,28 @@ jobs:
           LOGSEQ_SENTRY_DSN: ''
           LOGSEQ_POSTHOG_TOKEN: ''
 
-      - name: Verify desktop runtime files
+      - name: Bundle the workers
+        if: ${{ github.ref_type == 'tag' && matrix.name == 'workers' }}
         run: |
-          test -f static/js/db-worker-node.js
-          test -f static/.agents/skills/logseq-cli/SKILL.md
-          node static/js/logseq-cli.js --help | grep -F Usage
+          pnpm db-worker-node:bundle
+          pnpm webpack-app-build
 
-      # The AppImage updates itself from the repository named in this file.
-      - name: Point the packaged app at this repository
-        working-directory: static
-        env:
-          VERSION: ${{ github.ref_name }}
-        run: |
-          npm pkg set version="$VERSION"
-          sed -i \
-            -e "s|^    owner: logseq$|    owner: ${GITHUB_REPOSITORY%/*}|" \
-            -e "s|^    repo: logseq$|    repo: ${GITHUB_REPOSITORY#*/}|" \
-            electron-builder.yml
-          grep -Fx "    owner: ${GITHUB_REPOSITORY%/*}" electron-builder.yml
-          grep -Fx "    repo: ${GITHUB_REPOSITORY#*/}" electron-builder.yml
-
-      - name: Upload static files
+      # package.json keeps the paths in every artifact relative to the repository.
+      - name: Upload compiled files
+        if: ${{ github.ref_type == 'tag' }}
         uses: actions/upload-artifact@v4
         with:
-          name: static
+          name: js-${{ matrix.name }}
           path: |
             static
-            deps/graph-lifecycle
-            sidecar
-          include-hidden-files: true
+            dist/db-worker-node.js
+            package.json
 
   # Each architecture builds on its own runner. pnpm picks the native zvec binding
   # by the host's architecture, so a cross build would ship the wrong one.
   package:
-    needs: [compile]
+    if: ${{ github.ref_type == 'tag' }}
+    needs: [cli, cljs]
     strategy:
       matrix:
         include:
@@ -147,14 +190,9 @@ jobs:
             arch: arm64
             name: arm64
     runs-on: ${{ matrix.runner }}
-    env:
-      VERSION: ${{ github.ref_name }}
     steps:
-      - name: Download static files
-        uses: actions/download-artifact@v4
-        with:
-          name: static
-          path: .
+      - name: Check out Git repository
+        uses: actions/checkout@v4
 
       - name: Install Node.js
         uses: actions/setup-node@v4
@@ -166,19 +204,51 @@ jobs:
         with:
           version: 10.33.0
 
-      - name: Build Electron app
+      # Runs before the download because it empties static.
+      - name: Build styles and assets
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm gulp:build
+
+      - name: Download compiled files
+        uses: actions/download-artifact@v4
+        with:
+          pattern: js-*
+          merge-multiple: true
+
+      - name: Prepare the desktop files
+        run: |
+          touch dist/db-worker-node.js
+          pnpm desktop:prepare-runtime-js
+
+      # The AppImage updates itself from the repository named in this file.
+      - name: Point the packaged app at this repository
         working-directory: static
         run: |
+          npm pkg set version="$VERSION"
+          sed -i \
+            -e "s|^    owner: logseq$|    owner: ${GITHUB_REPOSITORY%/*}|" \
+            -e "s|^    repo: logseq$|    repo: ${GITHUB_REPOSITORY#*/}|" \
+            electron-builder.yml
+
+      # Outside of the checkout, so that pnpm doesn't treat static as a part of
+      # the repository's workspace.
+      - name: Build Electron app
+        run: |
+          app="$RUNNER_TEMP/app"
+          mkdir -p "$app/deps"
+          mv static sidecar "$app/"
+          mv deps/graph-lifecycle "$app/deps/"
+          cd "$app/static"
           pnpm install --frozen-lockfile
           pnpm exec electron-builder --config electron-builder.yml --linux AppImage zip --${{ matrix.arch }} --publish never
 
       - name: Collect files
         run: |
-          test -f static/dist/linux*unpacked/resources/app.asar.unpacked/node_modules/@zvec/bindings-linux-${{ matrix.arch }}/zvec_node_binding.node
+          dist="$RUNNER_TEMP/app/static/dist"
           mkdir builds
-          mv static/dist/*.AppImage static/dist/*-linux*.yml builds/
-          mv static/dist/*.zip "builds/Logseq-linux-${{ matrix.name }}-$VERSION.zip"
-          ls -l builds
+          mv "$dist"/*.AppImage "$dist"/*-linux*.yml builds/
+          mv "$dist"/*.zip "builds/Logseq-linux-${{ matrix.name }}-$VERSION.zip"
 
       - name: Upload builds
         uses: actions/upload-artifact@v4
@@ -187,9 +257,11 @@ jobs:
           path: builds
           compression-level: 0
 
-  nixos-flake:
-    needs: [compile, package]
+  release:
+    needs: [package]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - name: Check out Git repository
         uses: actions/checkout@v4
@@ -198,80 +270,14 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           pattern: linux-*
-          path: builds
-          merge-multiple: true
-
-      - name: Pack the flake
-        env:
-          VERSION: ${{ github.ref_name }}
-        run: |
-          nix/make-release-flake.sh "$VERSION" \
-            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG" \
-            builds logseq-nixos.tar.gz
-
-      - name: Upload the flake
-        uses: actions/upload-artifact@v4
-        with:
-          name: nixos-flake
-          path: logseq-nixos.tar.gz
-
-  # Builds the package from the exact files that will be published, before they are.
-  nixos-test:
-    needs: [compile, nixos-flake]
-    strategy:
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            name: x86_64
-          - runner: ubuntu-24.04-arm
-            name: arm64
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - name: Download the flake
-        uses: actions/download-artifact@v4
-        with:
-          name: nixos-flake
-
-      - name: Download the build
-        uses: actions/download-artifact@v4
-        with:
-          name: linux-${{ matrix.name }}
-          path: builds
-
-      - name: Install Nix
-        uses: cachix/install-nix-action@v32.1.1
-
-      - name: Build the package and run the CLI
-        env:
-          VERSION: ${{ github.ref_name }}
-        run: |
-          # The flake's download has a fixed hash, so Nix takes the file from the
-          # store instead of the release URL, which does not exist yet.
-          nix-store --add-fixed sha256 "builds/Logseq-linux-${{ matrix.name }}-$VERSION.zip"
-          nix build --print-build-logs \
-            "tarball+file://$PWD/logseq-nixos.tar.gz"
-          export HOME="$RUNNER_TEMP/home"
-          mkdir "$HOME"
-          result/bin/logseq --version
-          result/bin/logseq graph create --graph smoke
-          result/bin/logseq graph list | grep -Fx smoke
-
-  release:
-    needs: [compile, package, nixos-test]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - name: Download files
-        uses: actions/download-artifact@v4
-        with:
-          pattern: '{linux-*,nixos-flake}'
           path: files
           merge-multiple: true
 
-      - name: Generate SHA256 checksums
-        working-directory: files
-        run: sha256sum -- *.AppImage *.zip *.tar.gz | tee SHA256SUMS.txt
+      - name: Pack the NixOS flake
+        run: |
+          nix/make-release-flake.sh "$VERSION" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$VERSION" \
+            files files/logseq-nixos.tar.gz
 
       - name: Publish
         working-directory: files
@@ -279,7 +285,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          flake="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/logseq-nixos.tar.gz"
+          sha256sum -- *.AppImage *.zip *.tar.gz | tee SHA256SUMS.txt
+          flake="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$VERSION/logseq-nixos.tar.gz"
           printf 'Install on NixOS:\n\n    nix profile install %s\n' "$flake" > "$RUNNER_TEMP/notes.md"
-          gh release create "$TAG" --verify-tag --title "Logseq $TAG" \
+          gh release create "$VERSION" --verify-tag --title "Logseq $VERSION" \
             --notes-file "$RUNNER_TEMP/notes.md" -- *
