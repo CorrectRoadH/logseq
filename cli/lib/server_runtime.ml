@@ -163,27 +163,62 @@ let server_of_health ~fallback_port body =
     raw = Some raw;
   }
 
-let discover_server (_pid, port) =
+type probe = Answered of server | Timed_out of server | Not_a_worker
+
+(* A worker cannot answer while it runs a long task. Its process and port are
+   known, but not its graph. *)
+let unresponsive_server (pid, port) =
+  let host = "127.0.0.1" in
+  {
+    repo = Cli_primitive.create_repo "";
+    graph = None;
+    pid;
+    host;
+    port;
+    base_url = "http://" ^ host ^ ":" ^ string_of_int port;
+    status = Unknown;
+    revision = None;
+    root_dir = None;
+    owner_source = Cli_primitive.Unknown;
+    owned = false;
+    raw = None;
+  }
+
+let probe_server (pid, port) =
   Cli_effect.catch
     (Cli_effect.map
        (fun (response, body) ->
          if http_health_response response then
-           Some (server_of_health ~fallback_port:port body)
-         else None)
+           Answered (server_of_health ~fallback_port:port body)
+         else Not_a_worker)
        (http_request ~method_:Fetch.Get
           ~url:("http://127.0.0.1:" ^ string_of_int port ^ "/healthz")
           ~headers:(Vec.singleton ("Accept", "application/json"))
           ~body:""
           ~timeout_span:(Some (Time.span_of_ms 1_000L))))
-    (fun _ -> Cli_effect.pure None)
+    (function
+      | Failure message when String.equal message "request timeout" ->
+          Cli_effect.pure (Timed_out (unresponsive_server (pid, port)))
+      | _ -> Cli_effect.pure Not_a_worker)
+
+let probe_servers config =
+  read_server_list (server_list_path config)
+  |> Vec.filter (fun (pid, _) -> process_alive pid)
+  |> Vec.map probe_server |> Cli_effect.all
 
 let list_servers config =
-  let entries =
-    read_server_list (server_list_path config)
-    |> Vec.filter (fun (pid, _) -> process_alive pid)
-  in
-  Cli_effect.map (Vec.filter_map Fun.id)
-    (Cli_effect.all (Vec.map discover_server entries))
+  probe_servers config
+  |> Cli_effect.map
+       (Vec.filter_map (function
+         | Answered server | Timed_out server -> Some server
+         | Not_a_worker -> None))
+
+let responsive_servers config =
+  probe_servers config
+  |> Cli_effect.map
+       (Vec.filter_map (function
+         | Answered server -> Some server
+         | Timed_out _ | Not_a_worker -> None))
 
 let script_candidates config =
   let project_dir = config.Cli_config.project_dir in
@@ -367,7 +402,7 @@ let revision_matches cli_revision server =
 
 let cleanup_revision_mismatched_servers config ~cli_revision =
   let open Cli_effect in
-  bind (list_servers config) (fun servers ->
+  bind (responsive_servers config) (fun servers ->
       let mismatched =
         Vec.filter
           (fun server -> not (revision_matches cli_revision server))

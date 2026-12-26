@@ -60,7 +60,10 @@ let server_value (server : Server_runtime.server) =
     ( Vec.of_array
         [|
           ( Edn_util.keyword "repo",
-            Edn_util.string (Cli_primitive.string_of_repo server.repo) );
+            match server.graph with
+            | Some _ ->
+                Edn_util.string (Cli_primitive.string_of_repo server.repo)
+            | None -> Edn_util.nil );
           ( Edn_util.keyword "graph",
             match server.graph with
             | Some graph ->

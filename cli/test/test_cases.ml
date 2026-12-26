@@ -1582,6 +1582,79 @@ let () =
               (Printf.sprintf "expected two graph info requests, got %d"
                  !request_count)));
 
+  test_promise "show prints thousands of blocks and linked references" (fun () ->
+      let count = 3000 in
+      let entities make = "[" ^ Vec.string_concat "," (Vec.init count make) ^ "]" in
+      let server =
+        invoke_server (fun body ->
+            let calls name = Js.String.includes ~search:("thread-api/" ^ name) body in
+            if calls "get-block-refs" then
+              entities (fun index ->
+                  Printf.sprintf "[\"^ \",\"~:db/id\",%d]" (index + 10_000))
+            else if calls "pull" then
+              "[\"^ \",\"~:db/id\",1,\"~:block/title\",\"Hub\"]"
+            else if calls "q" then
+              entities (fun index ->
+                  Printf.sprintf
+                    "[[\"^ \",\"~:db/id\",%d,\"~:block/title\",\"b%d\",\"~:block/order\",\"a%05d\",\"~:block/parent\",[\"^ \",\"~:db/id\",1]]]"
+                    (index + 2) index (count - index))
+            else (
+              fail_test ("unexpected request: " ^ body);
+              ""))
+      in
+      with_server server (fun base_url ->
+          let* output =
+            run_cli_p
+              ~env:[| ("LOGSEQ_CLI_BASE_URL", base_url) |]
+              [| "--graph"; "alpha"; "show"; "--page"; "Hub" |]
+          in
+          ignore (expect_cli_exit_zero "show large page" output);
+          ignore
+            (expect_named_contains "reference count" output.stdout
+               "Linked References (3000)");
+          let position label = Js.String.indexOf ~search:label output.stdout in
+          if position "b2999\n" < 0 || position "b2999\n" > position "b0\n" then
+            fail_promise "blocks must be printed in block order"
+          else Js.Promise.resolve pass));
+
+  test_promise "server list and doctor report a worker too busy to answer"
+    (fun () ->
+      let root = temp_dir "logseq-cli-busy-server-" in
+      let server = create_server (fun[@u] _req _res -> ()) in
+      with_server server (fun base_url ->
+          let colon = String.rindex base_url ':' in
+          let port =
+            String.sub base_url (colon + 1) (String.length base_url - colon - 1)
+          in
+          write_file
+            (Node.Path.join [| root; "server-list" |])
+            (string_of_int process_pid ^ " " ^ port ^ "\n");
+          let script = Node.Path.join [| root; "db-worker-node.js" |] in
+          write_file script "";
+          let run args =
+            run_cli_p
+              ~env:[| ("LOGSEQ_DB_WORKER_NODE_SCRIPT", script) |]
+              (Array.append [| "--root-dir"; root; "--output"; "json" |] args)
+          in
+          let* listed = run [| "server"; "list" |] in
+          let* checked = run [| "doctor" |] in
+          let* cleaned = run [| "server"; "cleanup" |] in
+          remove_tree root;
+          ignore
+            (expect_named_contains "busy server" listed.stdout
+               (Printf.sprintf "\"repo\":null,\"graph\":null,\"pid\":%d"
+                  process_pid));
+          ignore
+            (expect_named_contains "busy status" listed.stdout
+               "\"status\":\"unknown\"");
+          ignore
+            (expect_named_contains "doctor" checked.stdout
+               "1 server not responding");
+          ignore
+            (expect_named_contains "cleanup leaves it alone" cleaned.stdout
+               "\"checked\":0");
+          Js.Promise.resolve pass));
+
   test_promise "graph info rejects an unverified published endpoint" (fun () ->
       let root = temp_dir "logseq-cli-graph-info-existing-server-" in
       let request_count = ref 0 in

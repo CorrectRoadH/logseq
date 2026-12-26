@@ -599,14 +599,34 @@ let assoc_children value children =
   if Vec.is_empty children then value
   else Edn_util.assoc "block/children" (Edn_util.vector_vec children) value
 
+module Id_map = Map.Make (Int64)
+
+let blocks_by_parent blocks =
+  Vec.fold_left
+    (fun by_parent block ->
+      match parent_id_of block with
+      | None -> by_parent
+      | Some parent_id ->
+          Id_map.update parent_id
+            (fun children ->
+              Some
+                (Vec.push_back
+                   (Option.value children ~default:Vec.empty)
+                   (order_key block, block)))
+            by_parent)
+    Id_map.empty blocks
+  |> Id_map.map (fun children ->
+      children
+      |> Vec.sort (fun (a, _) (b, _) -> String.compare a b)
+      |> Vec.map snd)
+
 let build_children ?max_depth blocks root_id =
+  let by_parent = blocks_by_parent blocks in
   let rec children_of depth parent_id =
     match max_depth with
     | Some max_depth when depth >= max_depth -> Vec.empty
     | _ ->
-        blocks
-        |> Vec.filter (fun block -> parent_id_of block = Some parent_id)
-        |> Vec.sort (fun a b -> String.compare (order_key a) (order_key b))
+        Option.value (Id_map.find_opt parent_id by_parent) ~default:Vec.empty
         |> Vec.map (fun block ->
             match id_of block with
             | Some id -> assoc_children block (children_of (depth + 1) id)

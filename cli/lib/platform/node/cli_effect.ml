@@ -17,12 +17,33 @@ let wait () =
   let task = { state = Pending; callbacks = Rrbvec.empty } in
   (task, task)
 
+(* Callbacks run from one queue instead of calling each other, so the length of
+   a chain of binds is not limited by the size of the call stack. *)
+let ready : (unit -> unit) Queue.t = Queue.create ()
+let draining = ref false
+
+let run_ready () =
+  draining := true;
+  let failure = ref None in
+  while not (Queue.is_empty ready) do
+    try (Queue.pop ready) ()
+    with exn -> if Option.is_none !failure then failure := Some exn
+  done;
+  draining := false;
+  Option.iter raise !failure
+
+let schedule job =
+  Queue.push job ready;
+  if not !draining then run_ready ()
+
 let notify task state =
   if is_pending task then (
     task.state <- state;
     let callbacks = Rrbvec.rev task.callbacks in
     task.callbacks <- Rrbvec.empty;
-    Rrbvec.iter (fun callback -> callback state) callbacks)
+    Rrbvec.iter
+      (fun callback -> schedule (fun () -> callback state))
+      callbacks)
 
 let wakeup resolver value = notify resolver (Resolved value)
 let reject resolver exn = notify resolver (Rejected exn)
@@ -30,7 +51,7 @@ let reject resolver exn = notify resolver (Rejected exn)
 let on_state task callback =
   match task.state with
   | Pending -> task.callbacks <- Rrbvec.push_front task.callbacks callback
-  | state -> callback state
+  | state -> schedule (fun () -> callback state)
 
 let bind task f =
   let result, resolver = wait () in

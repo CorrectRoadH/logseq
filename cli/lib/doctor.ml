@@ -149,7 +149,9 @@ let server_value (server : Server_runtime.server) =
     (Vec.of_array
        [|
          ( Edn_util.keyword "repo",
-           Edn_util.string (Cli_primitive.string_of_repo server.repo) );
+           match server.graph with
+           | Some _ -> Edn_util.string (Cli_primitive.string_of_repo server.repo)
+           | None -> Edn_util.nil );
          ( Edn_util.keyword "graph",
            match server.graph with
            | Some graph -> Edn_util.string (Cli_primitive.string_of_graph graph)
@@ -161,13 +163,29 @@ let server_value (server : Server_runtime.server) =
 let check_running_servers config =
   Cli_effect.map
     (fun servers ->
-      let starting =
+      let with_status status =
         Vec.filter
-          (fun (server : Server_runtime.server) ->
-            server.status = Server_runtime.Starting)
+          (fun (server : Server_runtime.server) -> server.status = status)
           servers
       in
-      if Vec.is_empty starting then
+      let starting = with_status Server_runtime.Starting in
+      let unresponsive = with_status Server_runtime.Unknown in
+      let describe servers state =
+        if Vec.is_empty servers then None
+        else
+          Some
+            (Humanize_types.format_count_with_noun (Vec.length servers) "server"
+            ^ state)
+      in
+      let problems =
+        Vec.filter_map Fun.id
+          (Vec.of_array
+             [|
+               describe starting " still starting";
+               describe unresponsive " not responding";
+             |])
+      in
+      if Vec.is_empty problems then
         {
           id = Edn_util.keyword_t "running-servers";
           status = Ok;
@@ -185,11 +203,9 @@ let check_running_servers config =
           id = Edn_util.keyword_t "running-servers";
           status = Warning;
           code = Some Error.Doctor_server_not_ready;
-          message =
-            Humanize_types.format_count_with_noun (Vec.length starting) "server"
-            ^ " still starting";
+          message = Vec.string_concat ", " problems;
           path = None;
-          servers = Vec.map server_value starting;
+          servers = Vec.map server_value (Vec.append starting unresponsive);
           raw = None;
         })
     (Server_runtime.list_servers config)
