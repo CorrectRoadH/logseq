@@ -41,14 +41,21 @@
       (.exec db "PRAGMA wal_checkpoint(TRUNCATE)")
       (catch :default _))))
 
+(defn- page-stats
+  [^js db]
+  (let [pragma (fn [sql]
+                 (ffirst (js->clj (.exec db #js {:sql sql :rowMode "array"}))))]
+    {:pages (pragma "PRAGMA page_count")
+     :free-pages (pragma "PRAGMA freelist_count")}))
+
 (defn- maybe-vacuum!
-  [db vacuum? stats]
+  [db vacuum?]
   (when (and db
              (fn? (.-exec db))
              (case vacuum?
                :always true
                :never false
-               (sqlite-gc/should-vacuum? stats)))
+               (sqlite-gc/should-vacuum? (page-stats db))))
     (.exec db "VACUUM")))
 
 (defn gc-graph!
@@ -73,7 +80,7 @@
           (mark-last-gc-at! conn)
           (ldb/store-conn! conn)
           (let [stats (sqlite-gc/gc-kvs-table! db)]
-            (maybe-vacuum! db vacuum? stats)
+            (maybe-vacuum! db vacuum?)
             (checkpoint-after-gc! db)
             (log/info :gc-sqlite-dbs-done stats)
             stats)))

@@ -43,11 +43,10 @@
     (is (true? (sqlite-gc/due-for-gc? :missing 1000)))
     (is (true? (sqlite-gc/due-for-gc? 0 (+ sqlite-gc/gc-interval-ms 1))))
     (is (false? (sqlite-gc/due-for-gc? 100 (+ 100 (dec sqlite-gc/gc-interval-ms))))))
-  (testing "VACUUM only when a meaningful fraction or count was freed"
-    (is (false? (sqlite-gc/should-vacuum? {:total 100 :deleted 0})))
-    (is (false? (sqlite-gc/should-vacuum? {:total 1000 :deleted 50})))
-    (is (true? (sqlite-gc/should-vacuum? {:total 100 :deleted 20})))
-    (is (true? (sqlite-gc/should-vacuum? {:total 200000 :deleted 10000})))))
+  (testing "VACUUM only when a meaningful fraction of the file is free"
+    (is (false? (sqlite-gc/should-vacuum? {:pages 100 :free-pages 0})))
+    (is (false? (sqlite-gc/should-vacuum? {:pages 1000 :free-pages 50})))
+    (is (true? (sqlite-gc/should-vacuum? {:pages 100 :free-pages 20})))))
 
 (deftest gc-kvs-table-removes-unreachable-addrs
   (testing "Copy-on-write kvs nodes are collected in one reachability walk"

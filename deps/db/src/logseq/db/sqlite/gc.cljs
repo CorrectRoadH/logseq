@@ -13,8 +13,7 @@
   (* 15 60 1000))
 
 (def ^:private delete-batch-size 400)
-(def ^:private vacuum-min-freed-count 10000)
-(def ^:private vacuum-min-freed-fraction 0.10)
+(def ^:private vacuum-min-free-fraction 0.10)
 
 (defn due-for-gc?
   ([last-gc-at]
@@ -24,13 +23,11 @@
        (> (- now last-gc-at) gc-interval-ms))))
 
 (defn should-vacuum?
-  [{:keys [total deleted]}]
-  (let [total (or total 0)
-        deleted (or deleted 0)]
-    (and (pos? deleted)
-         (or (>= deleted vacuum-min-freed-count)
-             (and (pos? total)
-                  (>= (/ deleted total) vacuum-min-freed-fraction))))))
+  "Decides by the free pages in the file rather than by what the current GC
+  deleted, so that a GC interrupted before its VACUUM is made up for later."
+  [{:keys [pages free-pages]}]
+  (and (pos? free-pages)
+       (>= (/ free-pages pages) vacuum-min-free-fraction)))
 
 (defn- native-sqlite?
   "better-sqlite3 statements have `.run`. sqlite-wasm also exposes `.prepare`,

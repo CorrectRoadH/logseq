@@ -5,6 +5,7 @@
             [frontend.worker.handler.maintenance :as maintenance]
             [frontend.worker.state :as worker-state]
             [logseq.common.util :as common-util]
+            [logseq.db :as ldb]
             [logseq.db.frontend.schema :as db-schema]
             [logseq.db.sqlite.gc :as sqlite-gc]))
 
@@ -87,3 +88,23 @@
             (maintenance/gc-graph! repo {:vacuum? :never}))
           (is (= [] (get @*rows tail-addr)))
           (is (number? (:kv/value (d/entity (d/restore storage) :logseq.kv/graph-last-gc-at)))))))))
+
+(deftest gc-graph-vacuums-by-free-pages
+  (testing "Free pages left by an interrupted GC are reclaimed although nothing is deleted now"
+    (doseq [[free-pages vacuumed?] [[50 true] [1 false]]]
+      (let [repo "gc-vacuum"
+            sqls (atom [])]
+        (with-worker-graph
+          repo nil
+          (fn [_]
+            (swap! worker-state/*sqlite-conns assoc repo
+                   {:db #js {:exec (fn [sql]
+                                     (if (string? sql)
+                                       (swap! sqls conj sql)
+                                       (case (.-sql ^js sql)
+                                         "PRAGMA page_count" #js [#js [100]]
+                                         "PRAGMA freelist_count" #js [#js [free-pages]])))}})
+            (with-redefs [ldb/store-conn! (fn [& _])
+                          sqlite-gc/gc-kvs-table! (fn [& _] {:total 10 :deleted 0})]
+              (maintenance/gc-graph! repo {:vacuum? :when-needed}))
+            (is (= vacuumed? (some? (some #{"VACUUM"} @sqls))))))))))
