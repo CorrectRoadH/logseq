@@ -365,8 +365,32 @@
         (p/catch (fn [error]
                    (log-invoke-error! res error method-kw))))))
 
+(def ^:private local-only-methods
+  "Methods that reach beyond the graph's contents: they write to a given path,
+  delete the graph or handle encryption secrets. Requests on the shared address
+  are not authenticated, so only local clients may call them."
+  #{:thread-api/backup-db-sqlite
+    :thread-api/unsafe-unlink-db
+    :thread-api/get-e2ee-password
+    :thread-api/save-e2ee-password
+    :thread-api/verify-and-save-e2ee-password
+    :thread-api/change-e2ee-password
+    :thread-api/clear-e2ee-password
+    :thread-api/get-user-rsa-key-pair
+    :thread-api/init-user-rsa-key-pair
+    :thread-api/reset-user-rsa-key-pair
+    :thread-api/db-sync-ensure-user-rsa-keys})
+
+(defn- method-error
+  [method-kw args {:keys [bound-repo shared-address]}]
+  (if (and shared-address (contains? local-only-methods method-kw))
+    {:status 403
+     :error {:code :local-only
+             :message (str method-kw " is only available on the worker's machine")}}
+    (repo-error method-kw args bound-repo)))
+
 (defn- handle-invoke!
-  [proxy bound-repo ^js req ^js res]
+  [proxy opts ^js req ^js res]
   (->
    (p/let [body (<read-body req)
            payload (js/JSON.parse body)
@@ -377,7 +401,7 @@
                  args-for-validation (if (string? args')
                                        (ldb/read-transit-str args')
                                        args')]
-           (if-let [{:keys [status error]} (repo-error method-kw args-for-validation bound-repo)]
+           (if-let [{:keys [status error]} (method-error method-kw args-for-validation opts)]
              (send-json! res status {:ok false :error error})
              (p/let [_ (when-not (contains? non-repo-methods method-kw)
                          (assert-lock-owner!))
@@ -401,7 +425,7 @@
                  10))
 
 (defn- handle-request!
-  [proxy {:keys [bound-repo stop-fn host port owner-source root-dir]} ^js req ^js res]
+  [proxy {:keys [bound-repo stop-fn host port owner-source root-dir] :as opts} ^js req ^js res]
   (let [url (.-url req)
         parsed-url (js/URL. url "http://127.0.0.1")
         request-path (.-pathname parsed-url)
@@ -437,7 +461,7 @@
 
       (= request-path "/v1/invoke")
       (if (= method "POST")
-        (handle-invoke! proxy bound-repo req res)
+        (handle-invoke! proxy opts req res)
         (send-text! res 405 "method-not-allowed"))
 
       (= url "/v1/shutdown")
