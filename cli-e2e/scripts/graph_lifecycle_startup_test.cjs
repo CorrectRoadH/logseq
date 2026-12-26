@@ -130,6 +130,17 @@ test('readiness wait survives a wall-clock jump across system sleep', async t =>
   await lifecycle.stopGraph(storage, 'demo', 'cli');
 });
 
+test('startup waits longer than the readiness budget while the graph opens', async t => {
+  const { root, storage, start, barrier } = await fixture(t);
+  const starting = start('during-open');
+  const pid = await barrier('during-open');
+  await sleep(31000);
+  assert.ok(lifecycle.pidExists(pid), 'A worker opening its graph must not be canceled');
+  fs.writeFileSync(path.join(root, 'release-during-open'), 'go');
+  assert.equal((await starting).pid, pid);
+  await lifecycle.stopGraph(storage, 'demo', 'cli');
+});
+
 test('a timed out observer cannot cancel a worker admitted by another caller', async t => {
   const { root, storage, start, barrier } = await fixture(t);
   const child = fork(script, ['--root-dir', root, '--repo', 'logseq_db_demo', '--mode', 'after-admission'],

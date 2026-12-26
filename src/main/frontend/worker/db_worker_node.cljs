@@ -636,7 +636,9 @@
                             ;; datoms), so only eagerly open a graph that
                             ;; already exists on disk.
                             (when (or db-exists? (:create-empty-db? opts))
-                              (<invoke! proxy method-str method-kw [repo (startup-db-opts opts)]))))]
+                              (lifecycle/openGraph
+                               admission
+                               #(<invoke! proxy method-str method-kw [repo (startup-db-opts opts)])))))]
                 (start-http-server! {:proxy proxy
                                      :repo repo
                                      :host host

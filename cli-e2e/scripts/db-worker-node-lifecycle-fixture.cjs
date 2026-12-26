@@ -75,6 +75,7 @@ const mode = args[args.indexOf('--mode') + 1];
     fs.writeFileSync(path.join(root, `continued-${stage}`), String(process.pid));
   }
   await barrier('after-admission');
+  await lifecycle.openGraph(runtime, () => barrier('during-open'));
   const identity = { repo, pid: process.pid, 'ownership-protocol': 'sqlite-v1', revision: 'current',
     'root-dir': runtime.root, ticket: runtime.ticket, generation: runtime.generation, 'owner-source': owner, storage };
   const graphDir = runtime.graphDir;

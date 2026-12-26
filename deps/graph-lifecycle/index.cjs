@@ -19,6 +19,8 @@ const HEALTH_PROBE_BUDGET = 6000;
 // One readiness poll includes the bounded health request and a 50ms sleep.
 const READY_POLL_MAX_ELAPSED = HEALTH_PROBE_BUDGET + 1000;
 const READY_BUDGET = 30000;
+// Migrating, collecting and compacting a large graph blocks its worker for minutes.
+const OPEN_BUDGET = 30 * 60 * 1000;
 const id = () => crypto.randomUUID();
 function fail(message, code = 'server-stop-failed') {
   throw Object.assign(new Error(message), { code });
@@ -236,6 +238,16 @@ function releaseOwnership(runtime) {
   const handle = ownership.get(runtime);
   if (!handle) fail('Graph ownership handle is missing', 'repo-locked');
   handle.release();
+}
+// Callers waiting for readiness allow OPEN_BUDGET instead of READY_BUDGET while `open` runs.
+async function openGraph(runtime, open) {
+  const file = runtimeFile(runtime, runtime.ticket);
+  assertOwnership(runtime);
+  writeJSON(file, { ...runtimeRecord(runtime), phase: 'opening' });
+  const result = await open();
+  assertOwnership(runtime);
+  writeJSON(file, { ...runtimeRecord(runtime), phase: 'initializing' });
+  return result;
 }
 async function publish(runtime, port, exposeReady) {
   return withLease(runtime, 'publish', () => {
@@ -846,9 +858,11 @@ async function startGraph({ storage, repo, script, owner = 'cli', createEmpty = 
     let record = await startOrJoin();
     // The wall clock jumps across system sleep, so budget only the time each poll observed.
     let budget = READY_BUDGET;
+    let openBudget = OPEN_BUDGET;
     let last = Date.now();
     for (;;) {
       const ticket = record.ticket;
+      let opening = false;
       const current = readJSON(ctx.stateFile);
       requireAvailable(ctx, current, record.generation);
       const stillRegistered = registered(current, record);
@@ -860,6 +874,7 @@ async function startGraph({ storage, repo, script, owner = 'cli', createEmpty = 
         record = await startOrJoin(record);
       } else {
         const runtime = readRuntime(ctx, record);
+        opening = runtime?.phase === 'opening';
         const port = runtime?.port || record.port;
         if (port) {
           let value;
@@ -877,13 +892,16 @@ async function startGraph({ storage, repo, script, owner = 'cli', createEmpty = 
       }
       if (record.ticket !== ticket) {
         budget = READY_BUDGET;
+        openBudget = OPEN_BUDGET;
         last = Date.now();
         continue;
       }
-      if (budget <= 0) fail('Worker failed to become ready', 'server-start-failed');
+      if (budget <= 0 || openBudget <= 0) fail('Worker failed to become ready', 'server-start-failed');
       await sleep(50);
       const now = Date.now();
-      budget -= Math.min(Math.max(now - last, 0), READY_POLL_MAX_ELAPSED);
+      const elapsed = Math.min(Math.max(now - last, 0), READY_POLL_MAX_ELAPSED);
+      if (opening) openBudget -= elapsed;
+      else budget -= elapsed;
       last = now;
     }
   } catch (error) {
@@ -919,5 +937,5 @@ function observe(storage, repo, generation, onChange) {
   return close;
 }
 
-module.exports = { ownershipPath, acquireOwnership, assertOwnership, releaseOwnership, resolveStorage, context, snapshot, pidExists, withLease, createGraph, admit, publish,
+module.exports = { ownershipPath, acquireOwnership, assertOwnership, releaseOwnership, resolveStorage, context, snapshot, pidExists, withLease, createGraph, admit, openGraph, publish,
   checkAdmission, recordStop, abortAdmission, startGraph, stopGraph, deleteGraph, observe, stopOutdatedWorkers };
