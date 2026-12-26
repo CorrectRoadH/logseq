@@ -369,6 +369,33 @@
                               (-> (stop!) (p/finally (fn [] (done))))
                               (done))))))))
 
+(deftest db-worker-node-does-not-log-graph-contents
+  (async done
+         (let [daemon (atom nil)
+               data-dir (node-helper/create-tmp-dir "db-worker-log-graph")
+               repo (str "logseq_db_log_graph_" (subs (str (random-uuid)) 0 8))
+               log-file (log-path data-dir repo)]
+           (-> (p/let [{:keys [host port stop!]}
+                       (start-daemon! {:root-dir data-dir
+                                       :repo repo})
+                       _ (reset! daemon {:stop! stop!})
+                       _ (invoke host port "thread-api/create-or-open-db" [repo {}])
+                       {:keys [status]}
+                       (invoke-raw host port "thread-api/q"
+                                   [repo ['[:find ?b :in $ ?title :where [?b :block/title ?title]]]])
+                       _ (p/delay 50)
+                       contents (.toString (fs/readFileSync log-file) "utf8")]
+                 (is (not= 200 status))
+                 (is (string/includes? contents "Too few inputs passed"))
+                 (is (string/includes? contents "#<db>"))
+                 (is (not (string/includes? contents "datascript/DB"))))
+               (p/catch (fn [e]
+                          (is false (str "unexpected error: " e))))
+               (p/finally (fn []
+                            (if-let [stop! (:stop! @daemon)]
+                              (-> (stop!) (p/finally (fn [] (done))))
+                              (done))))))))
+
 (deftest db-worker-node-logs-console-number-output
   (async done
          (let [daemon (atom nil)

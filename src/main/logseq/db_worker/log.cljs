@@ -4,6 +4,7 @@
             ["fs" :as fs]
             ["path" :as node-path]
             [clojure.string :as string]
+            [datascript.core :as d]
             [goog.log :as glog]
             [lambdaisland.glogi :as log]
             [logseq.cli.root-dir :as root-dir]
@@ -70,6 +71,26 @@
     {:repo-dir graph-dir-path
      :file-path file-path}))
 
+(def ^:private max-value-length 20000)
+
+(defn- print-value
+  "Prints `value` without the contents of dbs. Errors from datascript carry the
+  db they were given, which would write the user's whole graph to the log."
+  [value]
+  (let [print-impl (fn [obj writer opts]
+                     (if (d/db? obj)
+                       (-write writer "#<db>")
+                       ((:fallback-impl opts) obj writer opts)))
+        text (pr-str-with-opts [value] {:flush-on-newline true
+                                        :readably true
+                                        :meta false
+                                        :dup false
+                                        :print-length nil
+                                        :alt-impl print-impl})]
+    (if (< max-value-length (count text))
+      (str (subs text 0 max-value-length) "... (" (count text) " characters)")
+      text)))
+
 (defn- format-glogi-line
   [{:keys [time level message logger-name exception]}]
   (let [ts (.toISOString (js/Date. time))
@@ -79,8 +100,8 @@
                   "] ["
                   logger-name
                   "] "
-                  (pr-str message))]
-    (str base (when exception (str " " (pr-str exception))) "\n")))
+                  (print-value message))]
+    (str base (when exception (str " " (print-value exception))) "\n")))
 
 (defn- goog-get-level
   [^js logger]
@@ -139,6 +160,8 @@
     (reset! *writing? true)
     (try
       (let [text (string/replace (str text) #"\r\n?" "\n")
+            ;; A db printed by other code ends the text: its extent is unknown
+            text (string/replace text #"#datascript/DB[\s\S]*" "#<db>")
             text (string/replace text #"\n$" "")
             lines (if (string/blank? text)
                     [""]
