@@ -92,6 +92,16 @@
     :tx-data []}
    (outliner-template/dynamic-template-journal-days blocks)))
 
+(defn- without-temp-ids
+  "`insert-blocks` numbers its new blocks from -1 on every call, so tx-data of
+  several calls can share a transaction only when `:block/uuid` identifies them."
+  [tx-data]
+  (map (fn [tx]
+         (if (and (map? tx) (:block/uuid tx) (some-> (:db/id tx) neg?))
+           (dissoc tx :db/id)
+           tx))
+       tx-data))
+
 (defn- insert-tag-templates
   [tx-report]
   (let [db (:db-after tx-report)
@@ -128,16 +138,16 @@
         tag-additions (->> (:tx-data tx-report)
                            (filter (fn [d] (and (= (:a d) :block/tags) (:added d))))
                            (group-by :e))
-        insertion-inputs (mapcat
+        insertion-inputs (map
                           (fn [[e datoms]]
                             (let [templates (->> (set (map :v datoms))
                                                  (mapcat tag->templates)
                                                  distinct
                                                  (sort-by :block/created-at))]
-                              (map (fn [template]
-                                     {:object-id e
-                                      :blocks (raw-template-blocks template)})
-                                   templates)))
+                              ;; One insertion per object, so that blocks of
+                              ;; several templates get different orders.
+                              {:object-id e
+                               :blocks (mapcat raw-template-blocks templates)}))
                           tag-additions)
         {db-with-pages :db page-tx-data :tx-data} (ensure-template-journal-pages db (mapcat :blocks insertion-inputs))
         insert-tx-data (mapcat
@@ -151,10 +161,10 @@
                                              :keep-uuid? journal-template?
                                              :outliner-op :insert-template-blocks})]
                                 (concat
-                                 (:tx-data result)
+                                 (without-temp-ids (:tx-data result))
                                  (mapcat (fn [block]
                                            (when-let [refs (seq (outliner-pipeline/block-content-refs db-with-pages block))]
-                                             [{:db/id (:db/id block)
+                                             [{:db/id [:block/uuid (:block/uuid block)]
                                                :block/refs refs}]))
                                          (:blocks result)))))))
                         insertion-inputs)]

@@ -16,9 +16,11 @@
             [logseq.db.common.order :as db-order]
             [logseq.db.common.reference :as db-reference]
             [logseq.db.frontend.schema :as db-schema]
+            [logseq.db.frontend.validate :as db-validate]
             [logseq.db.sqlite.build :as sqlite-build]
             [logseq.db.sqlite.create-graph :as sqlite-create-graph]
             [logseq.db.sqlite.export :as sqlite-export]
+            [logseq.db.sqlite.util :as sqlite-util]
             [logseq.db.test.helper :as db-test]
             [logseq.graph-parser.block :as gp-block]
             [logseq.cli.common.db-worker :as cli-db-worker]
@@ -1446,6 +1448,50 @@
                (mapv :block/uuid (:block/refs inserted-block)))))
       (finally
         ;; return global fn back to previous behavior
+        (ldb/register-transact-pipeline-fn! identity)))))
+
+(deftest tag-templates-insert-into-several-pages-in-one-transaction-test
+  (let [conn (db-test/create-conn-with-blocks
+              {:pages-and-blocks
+               [{:page {:block/title "Templates"}
+                 :blocks [{:block/title "template 1"
+                           :build/children [{:block/title "parent <% current page %>"
+                                             :build/children [{:block/title "nested"}]}
+                                            {:block/title "second"}]}
+                          {:block/title "template 2"
+                           :build/children [{:block/title "other"}]}]}]
+               :classes {:DiaryEntry {}}})
+        diary-entry-id (:db/id (ldb/get-page @conn "DiaryEntry"))
+        outline (fn outline [block]
+                  (mapv (fn [child] [(:block/title child) (outline child)])
+                        (ldb/sort-by-order (:block/_parent block))))]
+    (ldb/transact! conn (mapv (fn [title]
+                                [:db/add (:db/id (db-test/find-block-by-content @conn title))
+                                 :logseq.property/template-applied-to
+                                 diary-entry-id])
+                              ["template 1" "template 2"]))
+    (ldb/register-transact-pipeline-fn! worker-pipeline/transact-pipeline)
+    (try
+      (ldb/transact! conn
+                     (mapv (fn [title]
+                             (assoc (sqlite-util/build-new-page title)
+                                    :block/tags #{:logseq.class/Page diary-entry-id}))
+                           ["page 1" "page 2"]))
+      (doseq [title ["page 1" "page 2"]
+              :let [page (ldb/get-page @conn title)
+                    children (ldb/sort-by-order (:block/_parent page))]]
+        (is (= [[(str "parent [[" title "]]") [["nested" []]]]
+                ["second" []]
+                ["other" []]]
+               (outline page)))
+        (is (= 3 (count children) (count (set (map :block/order children)))))
+        (is (= [(:block/uuid page)]
+               (->> children
+                    (filter #(string/starts-with? (:block/title %) "parent"))
+                    (mapcat :block/refs)
+                    (mapv :block/uuid)))))
+      (is (empty? (:errors (db-validate/validate-local-db! @conn))))
+      (finally
         (ldb/register-transact-pipeline-fn! identity)))))
 
 (deftest tag-template-insertion-creates-missing-journal-ref-test
