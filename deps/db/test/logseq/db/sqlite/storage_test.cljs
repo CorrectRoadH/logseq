@@ -117,3 +117,26 @@
     (is (thrown-with-msg? js/Error #"transaction log is incomplete"
                           (ds-storage/-restore storage 1)))
     (is (thrown-with-msg? js/Error #"transaction log is incomplete" (reopen! graph)))))
+
+(deftest logs-that-cannot-be-replayed-fail-to-open-and-stay-on-disk
+  (let [{:keys [sqlite conn] :as graph} (new-graph!)]
+    (doseq [value ["a" "b" "c"]]
+      (ldb/transact! conn [{:db/id 1 :name value} {:db/id 2 :tags [value]}]))
+    (let [expected (datoms @conn)
+          [seq-id content] (second (log-rows sqlite))
+          [[_ _ _ signed-tx]] (sqlite-util/read-transit-str content)
+          tx (abs signed-tx)
+          write-row! (fn [sqlite content]
+                       (run-sql! sqlite "update kvs_tail set content = ? where seq = ?" content seq-id))
+          _ (write-row! sqlite (sqlite-util/write-transit-str [[1 :name nil tx]]))
+          all-rows (fn [sqlite] [(rows sqlite "select * from kvs order by addr") (log-rows sqlite)])
+          before (all-rows sqlite)
+          error (try (reopen! graph) nil (catch :default e e))
+          sqlite' (new sqlite-cli/sqlite (:path graph) nil)]
+      (is (= {:type :db/tail-replay-failed :tx tx :error :transact/syntax} (ex-data error)))
+      (is (= before (all-rows sqlite')))
+      (write-row! sqlite' content)
+      (.close ^js sqlite')
+      (let [{sqlite'' :sqlite conn'' :conn} (open! (:path graph))]
+        (is (= expected (datoms @conn'')) "The later transactions are still there")
+        (.close ^js sqlite'')))))

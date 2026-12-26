@@ -26,6 +26,9 @@ replaced ones stayed in `kvs`.
    keep datascript's threshold.
 3. Unreachable nodes are collected when a graph opens, before anything can hold
    an older db value that still reads them.
+4. A logged transaction that can't be replayed fails the open and leaves the file
+   as it is. Skipping it would lose it for good when the next root empties the
+   log.
 
 The source of truth is the root, the nodes reachable from it, and the log.
 

@@ -160,16 +160,42 @@
     (log/error :invalid-data debug-data)
     (throw (ex-info "DB write failed with invalid data" debug-data))))
 
+(defn- make-conn [db opts]
+  ;; `datascript.conn/->Conn` is not exposed in nbb runtime.
+  ;; Start from a fresh conn and merge the desired internal state.
+  (let [conn (d/create-conn (:schema db))]
+    (swap! (:atom conn) merge opts)
+    conn))
+
+(defn- replay-tail
+  "Applies the stored transactions to the db of the stored root.
+  `datascript.storage/db-with-tail` skips a transaction that throws. The graph
+  then opened without it, and the next stored root emptied the tail for good.
+  Throw instead, which leaves the rows on disk as they are. The error carries
+  no datoms: it is logged, and they are the user's content."
+  [db tail]
+  (reduce
+   (fn [db datoms]
+     (if-let [tx (:tx (first datoms))]
+       (let [db-after (try
+                        (:db-after (d/with (assoc db :max-tx (dec tx)) datoms))
+                        (catch :default e
+                          (throw (ex-info "The graph's logged transactions could not be replayed. The graph file was left unchanged."
+                                          {:type :db/tail-replay-failed
+                                           :tx tx
+                                           :error (or (:error (ex-data e)) (.-name e))}))))]
+         (assoc db-after :max-tx tx))
+       db))
+   db tail))
+
 (defn- tail-max-tx
-  "The largest tx among the datoms of the stored tail restore-conn replayed."
-  [conn]
-  (reduce (fn [max-tx datoms]
-            (reduce (fn [max-tx datom] (max max-tx (:tx datom))) max-tx datoms))
-          0
-          (:tx-tail @(:atom conn))))
+  "The largest tx among the datoms of the stored tail."
+  [tail]
+  (transduce (comp cat (map :tx)) max 0 tail))
 
 (defn restore-storage-conn
   "Restores a datascript connection from `storage`, or nil when it holds no db.
+  Throws when a stored transaction can't be replayed.
   A restore replays each stored tail entry (the datoms of 1 transact!) and
   sets :max-tx to the tx of its first datom. A transaction the worker
   pipeline extends spans several tx ids (1 d/with each) in 1 entry, and the
@@ -179,11 +205,11 @@
   covers, was recomputed on every such reopen. Take the largest tx of the
   tail's datoms."
   [storage]
-  (when-let [conn (d/restore-conn storage)]
-    (let [max-tx (tail-max-tx conn)]
-      (when (> max-tx (:max-tx @conn))
-        (swap! conn assoc :max-tx max-tx))
-      conn)))
+  (when-let [[root-db tail] (storage/restore-impl storage {})]
+    (let [db (replay-tail root-db tail)]
+      (make-conn db {:db (update db :max-tx max (tail-max-tx tail))
+                     :tx-tail tail
+                     :db-last-stored root-db}))))
 
 (defkeyword ::reload-required? "A failed store could not be read back. Reload before the next write.")
 
@@ -337,13 +363,6 @@
          (if-let [transact-fn @*transact-fn]
            (transact-fn repo-or-conn tx-data tx-meta)
            (transact-sync repo-or-conn tx-data tx-meta)))))))
-
-(defn- make-conn [db opts]
-  ;; `datascript.conn/->Conn` is not exposed in nbb runtime.
-  ;; Start from a fresh conn and merge the desired internal state.
-  (let [conn (d/create-conn (:schema db))]
-    (swap! (:atom conn) merge opts)
-    conn))
 
 (defn- conn-from-db
   "Forked conn-from-db to not invoke `d/store`, it's unsafe to store during nested batch tx."
