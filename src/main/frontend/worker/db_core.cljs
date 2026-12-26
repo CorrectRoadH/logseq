@@ -74,6 +74,7 @@
 (defonce ^:private *wal-checkpoint-timers (atom {}))
 (def ^:private client-ops-cleanup-interval-ms (* 3 60 60 1000))
 (def ^:private wal-checkpoint-idle-ms 2000)
+(def ^:private wal-checkpoint-max-delay-ms 30000)
 (def ^:private wal-checkpoint-sql "PRAGMA wal_checkpoint(TRUNCATE)")
 (def ^:private default-graph-config-content (rc/inline "templates/config.edn"))
 
@@ -154,16 +155,26 @@
                    (cond-> {:error e}
                      repo (assoc :repo repo))))))))
 
+(defn- wal-checkpoint-delay-ms
+  "Waits for idle time, but not longer than the max delay after the first store
+  since the last checkpoint. The WAL would grow without limit otherwise."
+  [first-store-at now]
+  (max 0 (min wal-checkpoint-idle-ms
+              (- (+ first-store-at wal-checkpoint-max-delay-ms) now))))
+
 (defn- schedule-wal-checkpoint!
   [repo db]
-  (when-let [timer (get @*wal-checkpoint-timers repo)]
-    (js/clearTimeout timer))
-  (let [timer (js/setTimeout
-               (fn []
-                 (swap! *wal-checkpoint-timers dissoc repo)
-                 (checkpoint-db! repo db))
-               wal-checkpoint-idle-ms)]
-    (swap! *wal-checkpoint-timers assoc repo timer)))
+  (let [now (js/Date.now)
+        {:keys [timer first-store-at]
+         :or {first-store-at now}} (get @*wal-checkpoint-timers repo)
+        _ (when timer (js/clearTimeout timer))
+        timer' (js/setTimeout
+                (fn []
+                  (swap! *wal-checkpoint-timers dissoc repo)
+                  (checkpoint-db! repo db))
+                (wal-checkpoint-delay-ms first-store-at now))]
+    (swap! *wal-checkpoint-timers assoc repo {:timer timer'
+                                              :first-store-at first-store-at})))
 
 (defn- maybe-gc-kvs-on-open!
   "Collect unreachable kvs nodes after migrate/recycle and before listeners.
@@ -555,7 +566,7 @@
   (let [errors (atom [])
         attempt! (fn [f]
                    (try (f) (catch :default error (swap! errors conj error))))]
-    (when-let [timer (get @*wal-checkpoint-timers repo)]
+    (when-let [timer (:timer (get @*wal-checkpoint-timers repo))]
       (js/clearTimeout timer))
     (swap! *wal-checkpoint-timers dissoc repo)
     (doseq [^js handle [db search client-ops]]
@@ -671,7 +682,7 @@
   "WAL + exclusive lock. synchronous=NORMAL skips per-commit fsync: an app
   or worker crash stays durable; a power loss or OS crash can lose commits
   since the last checkpoint. The graph db checkpoints 2s after the last
-  store; that idle timer resets while writes continue. Search and
+  store, or 30s after the first one while writes continue. Search and
   client-ops keep sqlite's automatic 1000-page checkpoint."
   [^Object db]
   (.exec db "PRAGMA locking_mode=exclusive")

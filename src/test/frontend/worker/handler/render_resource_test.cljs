@@ -6,6 +6,7 @@
             [frontend.worker.handler.block :as block-handler]
             [frontend.worker.handler.block-breadcrumb :as block-breadcrumb]
             [frontend.worker.handler.render-resource.engine :as render-engine]
+            [frontend.worker.handler.render-resource.query :as query-resource]
             [frontend.worker.handler.query :as query-handler]
             [frontend.worker.handler.search :as search-handler]
             [frontend.worker.query-dsl :as query-dsl]
@@ -2669,6 +2670,15 @@
     (is (= response
            (-> response ldb/write-transit-str ldb/read-transit-str))
         "Query error payloads must stay transit-encodable.")))
+
+(deftest query-error-data-does-not-contain-the-graph-test
+  (let [{:keys [conn]} (render-resource-fixture)
+        error (try
+                (d/q '[:find ?b :in $ ?missing :where [?b :block/title ?missing]] @conn)
+                (catch :default e e))
+        [_ value] (query-resource/isolated-query-failure error)]
+    (is (some d/db? (:got (ex-data error))))
+    (is (= ["<db>"] (get-in value [:error :data :got])))))
 
 (defn- assert-isolated-query-failure
   [conn failing-query]

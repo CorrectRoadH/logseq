@@ -257,6 +257,10 @@
    into their printed form so renderer payloads always serialize."
   [value]
   (cond
+    ;; A db is also a map, and copying it means copying the graph
+    (d/db? value)
+    "<db>"
+
     (map? value)
     (into {} (map (fn [[k v]]
                     [(transit-safe-value k) (transit-safe-value v)]))
@@ -293,8 +297,10 @@
 (defn isolated-query-failure
   "Per-resource query error. Watch-all re-evaluates once the query is fixed."
   [error]
-  (log/error :renderer-query-failed {:error error})
-  [common/watch-all (query-error-value error)])
+  (let [value (query-error-value error)]
+    ;; Not the error itself, its data can hold the whole db
+    (log/error :renderer-query-failed (assoc (:error value) :stack (.-stack error)))
+    [common/watch-all value]))
 
 (defn- query
   [db resource-key runtime]

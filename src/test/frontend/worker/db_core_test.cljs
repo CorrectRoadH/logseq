@@ -1579,6 +1579,12 @@
     (checkpoint-db! "test-repo" db)
     (is (= ["PRAGMA wal_checkpoint(TRUNCATE)"] @sql-calls))))
 
+(deftest wal-checkpoint-is-not-postponed-forever
+  (let [delay-ms #'db-core/wal-checkpoint-delay-ms]
+    (is (= 2000 (delay-ms 1000 1000)))
+    (is (= 500 (delay-ms 1000 30500)))
+    (is (= 0 (delay-ms 1000 40000)))))
+
 (deftest checkpoint-db-handles-non-function-exec
   (let [checkpoint-db! #'db-core/checkpoint-db!]
     ;; db without exec fn should not throw
