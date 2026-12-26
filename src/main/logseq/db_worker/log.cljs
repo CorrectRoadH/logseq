@@ -8,7 +8,8 @@
             [goog.log :as glog]
             [lambdaisland.glogi :as log]
             [logseq.cli.root-dir :as root-dir]
-            [logseq.common.graph-dir :as graph-dir]))
+            [logseq.common.graph-dir :as graph-dir]
+            [logseq.common.util :as common-util]))
 
 (defonce ^:private *installed (atom nil))
 (defonce ^:private *writing? (atom false))
@@ -25,6 +26,25 @@
   (str (.getFullYear date)
        (pad2 (inc (.getMonth date)))
        (pad2 (.getDate date))))
+
+(def max-file-size
+  "A day's log that reaches this many bytes is moved aside, replacing the part
+  that was moved aside before. A day keeps at most two files of this size."
+  (* 10 1024 1024))
+
+(def ^:private retention-days 7)
+
+(defn- log-day
+  []
+  (yyyymmdd (js/Date. (common-util/time-ms))))
+
+(defn- log-file-name
+  [day]
+  (str "db-worker-node-" day ".log"))
+
+(defn- rotated-file-name
+  [day]
+  (str "db-worker-node-" day ".1.log"))
 
 (defn resolve-root-dir
   [root-dir]
@@ -44,32 +64,36 @@
 (defn log-path
   [root-dir repo]
   (node-path/join (repo-dir root-dir repo)
-                  (str "db-worker-node-" (yyyymmdd (js/Date.)) ".log")))
-
-(defn- log-files
-  [graph-dir-path]
-  (->> (when (fs/existsSync graph-dir-path)
-         (fs/readdirSync graph-dir-path))
-       (filter (fn [^js name]
-                 (re-matches #"db-worker-node-\d{8}\.log" name)))
-       (sort)))
+                  (log-file-name (log-day))))
 
 (defn enforce-retention!
   [graph-dir-path]
-  (let [files (log-files graph-dir-path)
-        excess (max 0 (- (count files) 7))]
-    (doseq [name (take excess files)]
+  (let [day->names (->> (fs/readdirSync graph-dir-path)
+                        (group-by #(second (re-matches #"db-worker-node-(\d{8})(?:\.1)?\.log" %))))
+        days (sort (remove nil? (keys day->names)))]
+    (doseq [day (drop-last retention-days days)
+            name (day->names day)]
       (fs/unlinkSync (node-path/join graph-dir-path name)))))
+
+(defn- append!
+  "Appends to today's log. A new day starts a new file and removes old ones."
+  [graph-dir-path text]
+  (let [day (log-day)
+        file-path (node-path/join graph-dir-path (log-file-name day))
+        ^js stat (fs/statSync file-path #js {:throwIfNoEntry false})]
+    (when (and stat (<= max-file-size (.-size stat)))
+      (fs/renameSync file-path (node-path/join graph-dir-path (rotated-file-name day))))
+    (fs/appendFileSync file-path text)
+    (when-not stat
+      (enforce-retention! graph-dir-path))))
 
 (defn- ensure-log-file!
   [{:keys [storage repo]}]
-  (let [graph-dir-path (node-path/join (.-graphsDir ^js storage) (graph-dir/repo->encoded-graph-dir-name repo))
-        file-path (node-path/join graph-dir-path (str "db-worker-node-" (yyyymmdd (js/Date.)) ".log"))]
+  (let [graph-dir-path (node-path/join (.-graphsDir ^js storage) (graph-dir/repo->encoded-graph-dir-name repo))]
     (fs/mkdirSync graph-dir-path #js {:recursive true})
-    (fs/writeFileSync file-path "" #js {:flag "a"})
+    (append! graph-dir-path "")
     (enforce-retention! graph-dir-path)
-    {:repo-dir graph-dir-path
-     :file-path file-path}))
+    graph-dir-path))
 
 (def ^:private max-value-length 20000)
 
@@ -155,7 +179,7 @@
     (value->text payload encoding)))
 
 (defn- append-lines!
-  [file-path source text]
+  [graph-dir-path source text]
   (when-not (or @*writing? @*forwarding?)
     (reset! *writing? true)
     (try
@@ -167,13 +191,13 @@
                     [""]
                     (string/split text #"\n"))]
         (doseq [line lines]
-          (fs/appendFileSync file-path
-                             (str (.toISOString (js/Date.))
-                                  " [stdio] ["
-                                  source
-                                  "] "
-                                  line
-                                  "\n"))))
+          (append! graph-dir-path
+                   (str (.toISOString (js/Date.))
+                        " [stdio] ["
+                        source
+                        "] "
+                        line
+                        "\n"))))
       (finally
         (reset! *writing? false)))))
 
@@ -194,37 +218,37 @@
       (reset! *forwarding? false))))
 
 (defn- wrap-print!
-  [{:keys [file-path] :as state}]
+  [{:keys [graph-dir-path] :as state}]
   (let [original-print-fn *print-fn*
         original-print-err-fn *print-err-fn*]
     (set-print-fn!
      (fn [value]
-       (append-lines! file-path "stdout" value)
+       (append-lines! graph-dir-path "stdout" value)
        (call-print-original original-print-fn value)))
     (set-print-err-fn!
      (fn [value]
-       (append-lines! file-path "stderr" value)
+       (append-lines! graph-dir-path "stderr" value)
        (call-print-original original-print-err-fn value)))
     (assoc state
            :original-print-fn original-print-fn
            :original-print-err-fn original-print-err-fn)))
 
 (defn- wrap-console!
-  [{:keys [file-path] :as state}]
+  [{:keys [graph-dir-path] :as state}]
   (let [original-log (.-log js/console)
         original-warn (.-warn js/console)
         original-error (.-error js/console)]
     (set! (.-log js/console)
           (fn [& args]
-            (append-lines! file-path "console.log" (args->text args))
+            (append-lines! graph-dir-path "console.log" (args->text args))
             (call-original original-log js/console args)))
     (set! (.-warn js/console)
           (fn [& args]
-            (append-lines! file-path "console.warn" (args->text args))
+            (append-lines! graph-dir-path "console.warn" (args->text args))
             (call-original original-warn js/console args)))
     (set! (.-error js/console)
           (fn [& args]
-            (append-lines! file-path "console.error" (args->text args))
+            (append-lines! graph-dir-path "console.error" (args->text args))
             (call-original original-error js/console args)))
     (assoc state
            :original-console-log original-log
@@ -232,19 +256,19 @@
            :original-console-error original-error)))
 
 (defn- wrap-stream!
-  [stream source file-path]
+  [stream source graph-dir-path]
   (let [original-write (.-write stream)]
     (set! (.-write stream)
           (fn [& args]
-            (append-lines! file-path source (chunk-args->text args))
+            (append-lines! graph-dir-path source (chunk-args->text args))
             (call-original original-write stream args)))
     original-write))
 
 (defn- wrap-streams!
-  [{:keys [file-path] :as state}]
+  [{:keys [graph-dir-path] :as state}]
   (assoc state
-         :original-stdout-write (wrap-stream! (.-stdout js/process) "stdout" file-path)
-         :original-stderr-write (wrap-stream! (.-stderr js/process) "stderr" file-path)))
+         :original-stdout-write (wrap-stream! (.-stdout js/process) "stdout" graph-dir-path)
+         :original-stderr-write (wrap-stream! (.-stderr js/process) "stderr" graph-dir-path)))
 
 (defn uninstall!
   []
@@ -281,12 +305,12 @@
   [{:keys [root-dir storage repo log-level]}]
   (uninstall!)
   (let [storage (or storage (lifecycle/resolveStorage root-dir (graphs-dir root-dir)))
-        {:keys [file-path]} (ensure-log-file! {:storage storage :repo repo})
+        graph-dir-path (ensure-log-file! {:storage storage :repo repo})
         original-root-level (current-root-level)
         handler (fn [record]
                   (when-not @*forwarding?
-                    (fs/appendFileSync file-path (format-glogi-line record))))
-        state (-> {:file-path file-path
+                    (append! graph-dir-path (format-glogi-line record))))
+        state (-> {:graph-dir-path graph-dir-path
                    :handler handler
                    :original-root-level original-root-level}
                   wrap-print!
@@ -295,4 +319,4 @@
     (log/add-handler handler)
     (log/set-levels {:glogi/root (or log-level :info)})
     (reset! *installed state)
-    file-path))
+    nil))
